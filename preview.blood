@@ -1,7 +1,7 @@
 namespace feather.preview
 
 @repr(C) @derive(Copy)
-pub struct Control { path: u64, hwnd: u64, stop: u64, pause: u64, resume: u64, hidden: u32, variant: u32, stage: u32 }
+pub struct Control { path: u64, hwnd: u64, stop: u64, pause: u64, resume: u64, hidden: u32, variant: u32, stage: u32, poster: u64 }
 
 pub extern service Preview {
     fn mutex(attrs: u64, owner: i32, name: std.ffi.CStr) -> u64 = "CreateMutexA"
@@ -21,7 +21,7 @@ pub fn worker(param: u64) -> u32 {
             let control = std.ffi.Ptr.from_raw<Control>(param).read()
             try {
                 let rc = feather.media.probe(control.path, 3, control)?
-                if rc == 68 && control.variant == 6 {
+                if rc == 68 && (control.variant == 6 || control.variant == 7) {
                     // The unsupported/no-stable-profile check runs before type negotiation and
                     // before any ReadSample. Old reader/manager/COM are already closed here.
                     control.variant = 0
@@ -34,7 +34,7 @@ pub fn worker(param: u64) -> u32 {
     }
 }
 
-pub fn blank() -> Control { Control { path: 0, hwnd: 0, stop: 0, pause: 0, resume: 0, hidden: 0, variant: 0, stage: 9 } }
+pub fn blank() -> Control { Control { path: 0, hwnd: 0, stop: 0, pause: 0, resume: 0, hidden: 0, variant: 0, stage: 9, poster: 0 } }
 
 pub fn window_input(param: u64, action: u32, lp: i64) needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview } {
     let c = std.ffi.Ptr.from_raw<Control>(param).read()
@@ -98,6 +98,10 @@ pub fn run(path: u64, hidden: bool) -> u32 needs { std.Unsafe, feather.win.Api, 
 }
 
 pub fn options(path: u64, hidden: bool, variant: u32, stage: u32) -> u32 needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    run_with_poster(path, hidden, variant, stage, 0)?
+}
+
+pub fn run_with_poster(path: u64, hidden: bool, variant: u32, stage: u32, poster: u64) -> u32 needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
     let instance = Preview.mutex(0, 0, c"Local\\Feather.Preview")
     let status = feather.win.Api.last_error()
     if instance == 0 { return 60 }
@@ -120,7 +124,7 @@ pub fn options(path: u64, hidden: bool, variant: u32, stage: u32) -> u32 needs {
     let data = feather.win.Api.alloc(0, std.mem.size_of<Control>() + 8)
     if data == 0 { return 60 }
     defer { let _ = feather.win.Api.free(data) }
-    let c = Control { path, hwnd, stop, pause, resume, hidden: if hidden { 1 } else { 0 }, variant, stage }
+    let c = Control { path, hwnd, stop, pause, resume, hidden: if hidden { 1 } else { 0 }, variant, stage, poster }
     std.ffi.MutPtr.from_raw<Control>(data).write(move c)
     policy_ptr(data).write(0)
     policy_ptr(data).add(1).write(0)

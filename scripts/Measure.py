@@ -110,10 +110,10 @@ def stats(values):
             "p95": seq[math.ceil(len(seq) * 0.95) - 1], "max_observed": seq[-1]}
 
 
-def measure(exe, clip, interval, counters, mode, stage=None, process_counts=False):
+def measure(exe, clip, interval, counters, mode, stage=None, process_counts=False, extra_args=()):
     if process_counts:
         import psutil
-    args = [exe, mode, clip] if stage is None else [exe, mode, str(stage), clip]
+    args = [exe, mode, clip, *extra_args] if stage is None else [exe, mode, str(stage), clip, *extra_args]
     start = time.perf_counter()
     with subprocess.Popen(args, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, creationflags=subprocess.CREATE_NO_WINDOW) as proc:

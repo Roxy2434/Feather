@@ -48,6 +48,8 @@ pub fn probe(path: u64, mode: u32, control: feather.preview.Control) -> u32 need
     if hr < 0 { return error("ID3D10Multithread", hr)? }
     defer feather.com.release(mt.value)
     let _ = feather.com.Call.set_bool(feather.com.slot(mt.value, 5), mt.value, 1)
+    feather.com.release(mt.value)
+    mt.value = 0
 
     let manager = feather.com.Out { value: 0 }
     let token = feather.com.Word { value: 0 }
@@ -75,11 +77,11 @@ pub fn probe(path: u64, mode: u32, control: feather.preview.Control) -> u32 need
         hr = feather.com.Call.set_word(feather.com.slot(attrs.value, 21), attrs.value, feather.com.guid(0xa634a91c, 0x822b, 0x41b9, 0xa4944de4643612b0), 1)
         if hr < 0 { return error("MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS", hr)? }
     }
-    if control.variant == 3 || control.variant == 6 {
+    if control.variant == 3 || (control.variant == 6 || control.variant == 7) {
         let key = feather.com.guid(0x9c27891a, 0xed7a, 0x40e1, 0x88e8b22727a024ee)
         hr = feather.com.Call.set_word(feather.com.slot(attrs.value, 21), attrs.value, key, 1)
         if hr < 0 {
-            if control.variant == 6 { return 68 }
+            if (control.variant == 6 || control.variant == 7) { return 68 }
             return error("MF_LOW_LATENCY experiment", hr)?
         }
     }
@@ -91,16 +93,20 @@ pub fn probe(path: u64, mode: u32, control: feather.preview.Control) -> u32 need
     let reader = feather.com.Out { value: 0 }
     hr = Mf.reader(path, attrs.value, mut reader)
     if hr < 0 {
-        if control.variant == 6 { return 68 }
+        if (control.variant == 6 || control.variant == 7) { return 68 }
         return error("MFCreateSourceReaderFromURL (path/container/codec)", hr)?
     }
     defer feather.com.release(reader.value)
+    // Reader owns its callback/manager references; this construction bag
+    // need not keep additional references for the whole playback session.
+    feather.com.release(attrs.value)
+    attrs.value = 0
     hr = feather.com.Call.select_stream(feather.com.slot(reader.value, 4), reader.value, ALL, 0)
     if hr < 0 { return error("disable all streams", hr)? }
     hr = feather.com.Call.select_stream(feather.com.slot(reader.value, 4), reader.value, VIDEO, 1)
     if hr < 0 { return error("enable first video stream", hr)? }
 
-    if control.variant == 6 && !tested_low_latency_type(reader.value) { return 68 }
+    if (control.variant == 6 || control.variant == 7) && !tested_low_latency_type(reader.value) { return 68 }
     let ty = feather.com.Out { value: 0 }
     hr = Mf.media_type(mut ty)
     if hr < 0 { return error("MFCreateMediaType", hr)? }
@@ -113,9 +119,11 @@ pub fn probe(path: u64, mode: u32, control: feather.preview.Control) -> u32 need
     if hr < 0 { return error("MF_MT_SUBTYPE(NV12)", hr)? }
     hr = feather.com.Call.set_media_type(feather.com.slot(reader.value, 7), reader.value, VIDEO, 0, ty.value)
     if hr < 0 {
-        if control.variant == 6 { return 68 }
+        if (control.variant == 6 || control.variant == 7) { return 68 }
         return error("SetCurrentMediaType(NV12)", hr)?
     }
+    feather.com.release(ty.value)
+    ty.value = 0
 
     if control.stage == 3 {
         feather.diagnostic.types(reader.value, VIDEO)?

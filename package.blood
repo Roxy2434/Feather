@@ -4,6 +4,7 @@ Package {
     entry: "feather.main"
     ffi: Ffi {
         symbols: [
+            "CreateFileW", "GetFileSizeEx", "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile",
             "CreateEventW", "SetEvent", "ResetEvent", "InitializeCriticalSectionEx", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
             "GetOpenFileNameW", "CommDlgExtendedError", "UnregisterClassW", "CreateMutexA", "GetShellWindow", "GetWindow", "GetClassNameW", "FindWindowExW", "GetWindowThreadProcessId", "GetTopWindow", "CreateThread", "WaitForSingleObject", "WaitForMultipleObjects", "GetExitCodeThread", "CloseHandle", "Sleep", "LocalAlloc", "LocalFree",
             "GetModuleHandleW", "GetCurrentThreadId", "MultiByteToWideChar", "GetLastError", "ExitProcess", "GetTickCount64", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW", "CommandLineToArgvW",

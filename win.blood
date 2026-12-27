@@ -21,6 +21,11 @@ pub extern service Api {
     fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
     fn thread_exit(handle: u64, mut result: feather.com.Word) -> i32 = "GetExitCodeThread"
     fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn open_read(path: u64, access: u32, share: u32, sec: u64, create: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn file_size(file: u64, mut size: feather.com.Time) -> i32 = "GetFileSizeEx"
+    fn file_mapping(file: u64, sec: u64, protect: u32, high: u32, low: u32, name: u64) -> u64 = "CreateFileMappingW"
+    fn map_view(mapping: u64, access: u32, high: u32, low: u32, length: u64) -> u64 = "MapViewOfFile"
+    fn unmap_view(view: u64) -> i32 = "UnmapViewOfFile"
     @c_symbol("feather_thread_proc")
     fn thread_callback() -> std.ffi.CFn<fn(u64) -> u32>;
     fn module(name: u64) -> u64 = "GetModuleHandleW"

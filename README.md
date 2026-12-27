@@ -59,4 +59,4 @@ python scripts/Measure.py out/Feather.exe $clip --mode preview --runs 3 --out ou
 
 Build ghim Blood 0.0.24 (`#2f887fb2`, SHA-256 trong `scripts/Build.ps1`; nguồn upstream `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`), Clang/LLD 21.1.8, MSVC 14.36.32532 và Windows SDK 10.0.22000.0 qua `Use-Blood.ps1`. FFmpeg/ffprobe chỉ dùng ngoài runtime để tạo/xác minh corpus; Python 3.11+ chỉ dùng để đo. Script đóng gói chạy regression trên EXE giải nén trong thư mục sạch trước khi phát hành ZIP vào `out/`.
 
-Xem `OPTIMIZATION-REPORT.md` trong source để biết A/B của bản 0.1.1, nguyên nhân RAM cao và giới hạn còn lại. `VERIFICATION.md` và `RAM-QUALITY-REPORT.md` lưu kết quả của bản 0.1.0.
+Xem [báo cáo tối ưu 0.1.1](OPTIMIZATION-REPORT.md) để biết A/B và nguyên nhân RAM cao. `VERIFICATION.md` và `RAM-QUALITY-REPORT.md` lưu kết quả của bản 0.1.0. [Audit và thử nghiệm Atlas sau 0.1.1](ATLAS-AUDIT.md) giải thích vì sao vẫn giữ đường phát nguyên bản; Atlas không có trong ZIP phát hành v0.1.1-dev.

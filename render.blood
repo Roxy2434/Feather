@@ -19,7 +19,14 @@ pub struct Query { kind: u32, misc: u32 }
 @repr(C) @derive(Copy)
 pub struct SwapDesc { w: u32, h: u32, format: u32, stereo: i32, samples: u32, quality: u32, usage: u32, count: u32, scaling: u32, effect: u32, alpha: u32, flags: u32 }
 
+@repr(C) @derive(Copy)
+pub struct Initial { data: u64, pitch: u32, slice_pitch: u32 }
+@repr(C) @derive(Copy)
+pub struct Box { left: u32, top: u32, front: u32, right: u32, bottom: u32, back: u32 }
+
 pub extern service Gpu {
+    @indirect fn texture_initial(f: u64, obj: u64, desc: Texture, initial: Initial, mut result: feather.com.Out) -> i32
+    @indirect fn copy_region(f: u64, ctx: u64, dst: u64, dst_index: u32, x: u32, y: u32, z: u32, src: u64, src_index: u32, box: Box)
     fn sleep(ms: u32) = "Sleep"
     @indirect fn adapter_desc(f: u64, obj: u64, mut out: feather.diagnostic.AdapterDesc) -> i32
     @indirect fn get_desc(f: u64, obj: u64, mut desc: Texture)

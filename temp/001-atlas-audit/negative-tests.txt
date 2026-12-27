@@ -1,0 +1,6 @@
+Preview FAIL: configure 16:9 progressive SDR preview HRESULT=-2147024894
+Preview worker failed: exit=64
+Preview FAIL: configure 16:9 progressive SDR preview HRESULT=-201
+Preview worker failed: exit=64
+Preview FAIL: configure 16:9 progressive SDR preview HRESULT=-202
+Preview worker failed: exit=64

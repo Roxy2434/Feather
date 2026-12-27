@@ -65,9 +65,9 @@ pub fn play(dev: u64, ctx: u64, reader: u64, mailbox: u64, c: feather.preview.Co
                 return 0
             }
             if p.swap == 0 {
-                let init = setup(mut p, dev, ctx, reader, packet.stream, c.hwnd, c.variant == 1)
+                let init = setup(mut p, dev, ctx, reader, packet.stream, c.hwnd, c.variant, c.poster)
                 if init < 0 { return error("configure 16:9 progressive SDR preview", init)? }
-                if c.hidden != 0 { std.sys.Stdio.write_out("Renderer: direct=${p.target == 0} output=${p.w}x${p.h} BGRA8 swap_buffers=2 staging=0 variant=${c.variant}\n")? }
+                if c.hidden != 0 { std.sys.Stdio.write_out("Renderer: direct=${p.target == 0} output=${p.w}x${p.h} BGRA8 swap_buffers=2 staging=0 variant=${c.variant} atlas=${p.poster != 0} cached=${p.back != 0}\n")? }
             }
             if first {
                 first = false
@@ -151,7 +151,7 @@ pub fn play(dev: u64, ctx: u64, reader: u64, mailbox: u64, c: feather.preview.Co
     0
 }
 
-priv fn setup(mut p: feather.presenter.Plan, dev: u64, ctx: u64, reader: u64, stream: u32, hwnd: u64, legacy: bool) -> i32 needs { std.Unsafe, feather.com.Call, feather.render.Gpu, feather.win.Api, feather.callback.Events } {
+priv fn setup(mut p: feather.presenter.Plan, dev: u64, ctx: u64, reader: u64, stream: u32, hwnd: u64, variant: u32, poster: u64) -> i32 needs { std.Unsafe, feather.com.Call, feather.render.Gpu, feather.win.Api, feather.callback.Events } {
     if std.mem.size_of<Position>() != 24 || std.mem.align_of<Position>() != 8 { return -1 }
     let ty = feather.com.Out { value: 0 }
     let hr = feather.com.Call.indexed_out(feather.com.slot(reader, 6), reader, stream, mut ty)
@@ -166,7 +166,7 @@ priv fn setup(mut p: feather.presenter.Plan, dev: u64, ctx: u64, reader: u64, st
     if hr < 0 { return hr }
     let w = (size.value >> 32).to_u32()
     let h = (size.value & 0xffffffff).to_u32()
-    if w.to_u64() * 9 != h.to_u64() * 16 { return -101 }
+    if poster == 0 && w.to_u64() * 9 != h.to_u64() * 16 { return -101 }
     let v = feather.com.Word { value: 0 }
     let get32 = feather.com.slot(ty.value, 7)
     hr = feather.com.Call.get_word(get32, ty.value, feather.com.guid(0xe2724bb8, 0xe676, 0x4806, 0xb4b2a8d6efb44ccd), mut v)
@@ -177,7 +177,7 @@ priv fn setup(mut p: feather.presenter.Plan, dev: u64, ctx: u64, reader: u64, st
     if hr >= 0 && v.value != 2 { return -1040 - v.value.to_i32() }
     hr = feather.com.Call.get_word(get32, ty.value, feather.com.guid(0x5fb0fce9, 0xbe5c, 0x4935, 0xa811ec838f8eed93), mut v)
     if hr >= 0 && (v.value == 15 || v.value == 16) { return -2147024809 }
-    feather.presenter.setup(mut p, dev, ctx, hwnd, w, h, (rate.value >> 32).to_u32(), (rate.value & 0xffffffff).to_u32(), legacy)
+    feather.presenter.setup(mut p, dev, ctx, hwnd, w, h, (rate.value >> 32).to_u32(), (rate.value & 0xffffffff).to_u32(), variant, poster)
 }
 
 priv fn error(stage: str, hr: i32) -> u32 needs { std.sys.Stdio } fails { std.sys.IoError } {

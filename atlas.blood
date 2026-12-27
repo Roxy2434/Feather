@@ -1,0 +1,27 @@
+namespace feather.atlas
+
+// Lab ABI: one 640x384 patch with a 32px guard around the committed region.
+// The BGRA poster is exactly one tightly packed, opaque 3840x2160 frame.
+pub fn poster(dev: u64, path: u64, mut out: feather.com.Out) -> i32 needs { feather.win.Api, feather.render.Gpu, std.Unsafe } {
+    if std.mem.size_of<feather.render.Initial>() != 16 || std.mem.size_of<feather.render.Box>() != 24 { return -1 }
+    let file = feather.win.Api.open_read(path, 0x80000000, 1, 0, 3, 0x80, 0)
+    if file == 0xffffffffffffffff { return -2147024894 }
+    defer { let _ = feather.win.Api.close_handle(file) }
+    let size = feather.com.Time { value: 0 }
+    if feather.win.Api.file_size(file, mut size) == 0 || size.value != 33177600 { return -201 }
+    let mapping = feather.win.Api.file_mapping(file, 0, 2, 0, 0, 0)
+    if mapping == 0 { return -2147467259 }
+    defer { let _ = feather.win.Api.close_handle(mapping) }
+    let pixels = feather.win.Api.map_view(mapping, 4, 0, 0, 33177600)
+    if pixels == 0 { return -2147467259 }
+    defer { let _ = feather.win.Api.unmap_view(pixels) }
+    let desc = feather.render.Texture { w: 3840, h: 2160, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 0, bind: 0, cpu: 0, misc: 0 }
+    let initial = feather.render.Initial { data: pixels, pitch: 15360, slice_pitch: 0 }
+    feather.render.Gpu.texture_initial(feather.com.slot(dev, 5), dev, desc, initial, mut out)
+}
+
+pub fn compose(ctx: u64, back: u64, patch: u64, still: u64) needs { feather.render.Gpu, std.Unsafe } {
+    feather.render.Gpu.copy(feather.com.slot(ctx, 47), ctx, back, still)
+    let box = feather.render.Box { left: 32, top: 32, front: 0, right: 608, bottom: 352, back: 1 }
+    feather.render.Gpu.copy_region(feather.com.slot(ctx, 46), ctx, back, 0, 1056, 544, 0, patch, 0, box)
+}

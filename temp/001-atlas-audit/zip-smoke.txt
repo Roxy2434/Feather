@@ -1,0 +1,2 @@
+Win32 window smoke PASS
+Win32 native thread/COM smoke PASS

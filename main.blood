@@ -43,6 +43,12 @@ priv fn run() -> u32 needs { feather.win.Api, std.Unsafe, std.sys.Stdio, feather
         let variant = if wide_equals(args.read_at(1), "--stage-low-latency") { 3u32 } else { 1u32 }
         return feather.preview.options(args.read_at(3), true, variant, stage)?
     }
+    if count.value == 4 && wide_equals(args.read_at(1), "--atlas-test") {
+        return feather.preview.run_with_poster(args.read_at(2), true, 3, 9, args.read_at(3))?
+    }
+    if count.value == 3 && wide_equals(args.read_at(1), "--preview-test-cached") {
+        return feather.preview.options(args.read_at(2), true, 7, 9)?
+    }
     if count.value == 4 && wide_equals(args.read_at(1), "--replace-test") {
         let first = feather.preview.run(args.read_at(2), true)?
         if first != 0 { return first }

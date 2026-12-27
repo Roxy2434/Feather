@@ -1,6 +1,5 @@
 """Compare per-frame SHA-256 and source PTS at actual preview backbuffers, with instrumentation isolated from benchmarks."""
 import argparse
-import collections
 import json
 from pathlib import Path
 import re
@@ -47,6 +46,7 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--profiles', nargs='+', default=['720p30','4K30','4K60'])
     ap.add_argument('--all-variants', action='store_true')
+    ap.add_argument('--atlas-lab', type=Path, help='Compare full-source, cached and atlas backbuffers on lab clips')
     ap.add_argument('--toolchain', type=Path, default=Path(r'D:\project\blood-tools'))
     args = ap.parse_args()
     project = Path(__file__).resolve().parents[1]
@@ -82,19 +82,31 @@ pub extern service Gpu {
                "blood build --release -o FeatherQuality.exe; exit $LASTEXITCODE")
         subprocess.run(['powershell.exe', '-NoProfile', '-Command', cmd], cwd=root, check=True)
         exe = root / 'FeatherQuality.exe'
-        for profile in args.profiles:
-            clip = corpus / f'Feather {profile}.mp4'
+        cases = []
+        if args.atlas_lab:
+            lab = args.atlas_lab.resolve(strict=True)
+            for title in ('Sparse', 'Pan'):
+                src = str(lab / f'Atlas {title}.mp4')
+                variants = [('default', ['--preview-test', src], True), ('cached', ['--preview-test-cached', src], True)]
+                if title == 'Sparse':
+                    variants.append(('atlas', ['--atlas-test', str(lab/'Atlas patch.mp4'), str(lab/'Atlas poster.bgra')], False))
+                cases.append((title, 372, variants))
+        else:
+            for profile in args.profiles:
+                src = str(corpus / f'Feather {profile}.mp4')
+                variants = [('legacy', '--preview-test-legacy', False), ('default', '--preview-test', True)]
+                if args.all_variants:
+                    variants += [('direct', '--preview-test-direct', True), ('latency', '--preview-test-low-latency', True)]
+                cases.append((profile, 372 if profile == '4K60' else 192, [(n, [m, src], d) for n,m,d in variants]))
+        for profile, expected, variants in cases:
             baseline = None
-            variants = [('legacy','--preview-test-legacy',False), ('default','--preview-test',True)]
-            if args.all_variants:
-                variants += [('direct','--preview-test-direct',True), ('latency','--preview-test-low-latency',True)]
-            for name, mode, direct in variants:
-                log = subprocess.check_output([str(exe), mode, str(clip)], cwd=root, text=True,
+            for name, command, direct in variants:
+                log = subprocess.check_output([str(exe), *command], cwd=root, text=True, timeout=120,
                                               creationflags=subprocess.CREATE_NO_WINDOW)
+                clip = Path(command[1])
                 if ('direct=true' if direct else 'direct=false') not in log or (name == 'default' and 'variant=6' not in log):
                     raise RuntimeError(log)
                 frames = [tuple(map(int, t)) for t in re.findall(r'^Frame (\d+) (-?\d+) (\d+) (\d+) (\d+) (\d+)$', log, re.M)]
-                expected = 372 if profile == '4K60' else 192
                 if len(frames) != expected or any(f[0] != i for i, f in enumerate(frames)):
                     raise ValueError(f'Unexpected frame count/index: {profile}, {name}: {len(frames)}')
                 if baseline is None:
@@ -103,7 +115,7 @@ pub extern service Gpu {
                 pts_difference = [i for i in differences if baseline[i][1] != frames[i][1]]
                 bad |= bool(differences)
                 result.append({'profile': profile, 'variant': name, 'clip_sha256': sha(clip), 'count': expected,
-                               'mismatched_indices': differences, 'mismatched_pts_indices': pts_difference, 'frames': frames})
+                               'mismatched_indices': differences, 'mismatched_pts_indices': pts_difference, 'frames': frames, 'log': log})
                 print(profile, name, 'frames', len(frames), 'mismatch', len(differences), 'pts_mismatch', len(pts_difference), flush=True)
         args.out.write_text(json.dumps({'instrumented_exe_sha256': sha(exe), 'runs': result}, indent=2)+'\n')
     return int(bad)
