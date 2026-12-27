@@ -4,6 +4,11 @@
 
 [Tải bản preview Windows x64](https://github.com/Roxy2434/Feather/releases/tag/v0.1.1-dev) · [Báo cáo chi tiết](OPTIMIZATION-REPORT.md)
 
+## Đợt làm việc
+
+- [001 — Audit lõi và thử nghiệm Atlas](https://github.com/Roxy2434/Feather/tree/temp/temp/001-atlas-audit): báo cáo, dữ liệu đo và ZIP lab. Giữ nguyên đường phát mặc định; Atlas chỉ để thử nghiệm.
+- [Danh sách các đợt trên nhánh `temp`](https://github.com/Roxy2434/Feather/tree/temp/temp#readme)
+
 ## Kết quả đo: 0.1.0 → 0.1.1
 
 Đo A/B ở **preview ẩn** trên Windows 11, Ryzen 7 7840H + RTX 4060 Laptop. Cùng clip H.264 High, cùng độ phân giải và VC runtime; lấy mẫu mỗi 100 ms trong đoạn phát giữa lượt. Số dưới đây là **MB thập phân**; RAM riêng, private commit và bộ nhớ GPU là các chỉ số riêng, không cộng lại.
