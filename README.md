@@ -2,6 +2,30 @@
 
 **Bản development preview, chưa phải wallpaper.** Runtime Feather viết bằng Blood; dùng Windows Media Foundation, D3D11 và DXGI. ZIP mang `VCRUNTIME140.dll` app-local từ VC143 Redistributable; không chứa Python, FFmpeg hay browser runtime. Windows 11 x64 cần Media Foundation và driver hỗ trợ D3D11 Video Processor/fence.
 
+[Tải bản preview Windows x64](https://github.com/Roxy2434/Feather/releases/tag/v0.1.1-dev) · [Báo cáo chi tiết](OPTIMIZATION-REPORT.md)
+
+## Kết quả đo: 0.1.0 → 0.1.1
+
+Đo A/B ở **preview ẩn** trên Windows 11, Ryzen 7 7840H + RTX 4060 Laptop. Cùng clip H.264 High, cùng độ phân giải và VC runtime; lấy mẫu mỗi 100 ms trong đoạn phát giữa lượt. Số dưới đây là **MB thập phân**; RAM riêng, private commit và bộ nhớ GPU là các chỉ số riêng, không cộng lại.
+
+| Profile | RAM riêng P50 | RAM riêng P95 | Private commit P50 | GPU dedicated P50 |
+|---|---:|---:|---:|---:|
+| 720p30 | 48,29 → **40,77** (−15,6%) | 50,59 → 41,85 | 118,80 → 109,06 | 41,26 → 35,88 |
+| 4K30 | 177,12 → **85,23** (−51,9%) | 188,73 → 96,76 | 432,00 → 283,19 | 271,18 → 225,23 |
+| 4K60 | 168,82 → **97,74** (−42,1%) | 212,48 → 120,58 | 415,13 → 295,46 | 271,20 → 225,23 |
+
+**Chất lượng:** 756/756 khung hình có cùng SHA-256 của ảnh BGRA và cùng timestamp nguồn (PTS) với đường render cũ, kể cả sau loop. Phép kiểm tra ảnh chạy riêng, không bật đọc lại khung hình trong bài đo RAM.
+
+### Giới hạn
+
+- **Chưa đạt mục tiêu 10 MB**, kể cả 720p30. Không thấy CPU cải thiện nhất quán; chưa đo điện năng.
+- **Chưa phải wallpaper**: chưa gắn desktop. Bài thử xác nhận buffer 3840×2160, không xác nhận hình hiển thị native 4K, độ mượt hay số khung bị rớt trên màn hình.
+- Phạm vi đã thử: Windows x64, clip local 16:9, SDR BT.709, H.264 High trên một máy. Chưa kiểm chứng HDR, nhiều màn hình hay độ ổn định dài hạn.
+
+[Dữ liệu đo A/B (JSON)](https://github.com/Roxy2434/Feather/releases/download/v0.1.1-dev/opt-ab-packaged-crt.json) · [Đối chiếu khung hình và PTS (JSON)](https://github.com/Roxy2434/Feather/releases/download/v0.1.1-dev/opt-timeline-final.json)
+
+## Chạy thử
+
 Giải nén ZIP và chạy từ PowerShell:
 
 ```powershell
