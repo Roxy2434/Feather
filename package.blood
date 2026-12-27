@@ -1,0 +1,17 @@
+Package {
+    name: "feather"
+    version: "0.1.1"
+    entry: "feather.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateEventW", "SetEvent", "ResetEvent", "InitializeCriticalSectionEx", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
+            "GetOpenFileNameW", "CommDlgExtendedError", "UnregisterClassW", "CreateMutexA", "GetShellWindow", "GetWindow", "GetClassNameW", "FindWindowExW", "GetWindowThreadProcessId", "GetTopWindow", "CreateThread", "WaitForSingleObject", "WaitForMultipleObjects", "GetExitCodeThread", "CloseHandle", "Sleep", "LocalAlloc", "LocalFree",
+            "GetModuleHandleW", "GetCurrentThreadId", "MultiByteToWideChar", "GetLastError", "ExitProcess", "GetTickCount64", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW", "CommandLineToArgvW",
+            "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "PostQuitMessage", "PostMessageW", "SendMessageW", "GetMessageW", "PeekMessageW",
+            "WTSRegisterSessionNotification", "WTSUnRegisterSessionNotification", "RegisterPowerSettingNotification", "UnregisterPowerSettingNotification", "SetTimer", "KillTimer", "TranslateMessage", "DispatchMessageW", "DestroyWindow", "GetWindowLongPtrW", "SetWindowLongPtrW", "ShowWindow", "MsgWaitForMultipleObjectsEx",
+            "CoInitializeEx", "CoUninitialize", "MFStartup", "MFShutdown", "D3D11CreateDevice", "CreateDXGIFactory1", "MFCreateDXGIDeviceManager", "MFCreateAttributes", "MFCreateMediaType", "MFCreateSourceReaderFromURL",
+            "feather_window_proc", "feather_thread_proc", "feather_preview_worker", "feather_reader_qi", "feather_reader_add", "feather_reader_release", "feather_reader_sample", "feather_reader_flush", "feather_reader_event", "@indirect"
+        ]
+        windows: Link { libs: ["kernel32", "user32", "ole32", "mfplat", "d3d11", "dxgi", "mfreadwrite", "shell32", "wtsapi32", "comdlg32"] }
+    }
+}

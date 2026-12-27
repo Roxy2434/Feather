@@ -1,0 +1,184 @@
+namespace feather.callback
+
+// One credit per reader generation in this native probe. All mutable state is
+// accessed under a CRITICAL_SECTION. Each mailbox sample owns one COM ref.
+@repr(C) @derive(Copy)
+pub struct Completion { sample: u64, pts: i64, hr: i32, stream: u32, flags: u32, valid: u32, thread: u32 }
+@repr(C) @derive(Copy)
+pub struct Shared { table: u64, lock: u64, ready: u64, flushed: u64, refs: u32, duplicates: u32, result: Completion }
+@repr(C) @derive(Copy)
+pub struct Vtable { qi: u64, add: u64, release: u64, sample: u64, flush: u64, event: u64 }
+
+pub extern service Events {
+    fn create(attrs: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    fn set(event: u64) -> i32 = "SetEvent"
+    fn init(crit: u64, spin: u32, flags: u32) -> i32 = "InitializeCriticalSectionEx"
+    fn enter(crit: u64) = "EnterCriticalSection"
+    fn leave(crit: u64) = "LeaveCriticalSection"
+    fn destroy(crit: u64) = "DeleteCriticalSection"
+    @c_symbol("feather_reader_qi")
+    fn qi() -> std.ffi.CFn<fn(u64,u64,u64) -> i32>;
+    @c_symbol("feather_reader_add")
+    fn add() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("feather_reader_release")
+    fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("feather_reader_sample")
+    fn sample() -> std.ffi.CFn<fn(u64,i32,u32,u32,i64,u64) -> i32>;
+    @c_symbol("feather_reader_flush")
+    fn flush() -> std.ffi.CFn<fn(u64,u32) -> i32>;
+    @c_symbol("feather_reader_event")
+    fn event() -> std.ffi.CFn<fn(u64,u32,u64) -> i32>;
+}
+
+pub fn create() -> u64 needs { std.Unsafe, feather.win.Api, Events } {
+    let a = feather.win.Api.alloc(0, std.mem.size_of<Shared>())
+    let t = feather.win.Api.alloc(0, 48)
+    let lock = feather.win.Api.alloc(0, 40)
+    let ready = Events.create(0, 0, 0, 0)
+    let flushed = Events.create(0, 0, 0, 0)
+    if a != 0 && t != 0 && lock != 0 && ready != 0 && flushed != 0 && Events.init(lock, 0, 0) != 0 {
+        let table = Vtable {
+            qi: std.ffi.CFn.raw(Events.qi()), add: std.ffi.CFn.raw(Events.add()), release: std.ffi.CFn.raw(Events.release()),
+            sample: std.ffi.CFn.raw(Events.sample()), flush: std.ffi.CFn.raw(Events.flush()), event: std.ffi.CFn.raw(Events.event())
+        }
+        std.ffi.MutPtr.from_raw<Vtable>(t).write(move table)
+        let state = Shared { table: t, lock, ready, flushed, refs: 1, duplicates: 0, result: empty() }
+        std.ffi.MutPtr.from_raw<Shared>(a).write(move state)
+        return a
+    }
+    if flushed != 0 { let _ = feather.win.Api.close_handle(flushed) }
+    if ready != 0 { let _ = feather.win.Api.close_handle(ready) }
+    if lock != 0 { let _ = feather.win.Api.free(lock) }
+    if t != 0 { let _ = feather.win.Api.free(t) }
+    if a != 0 { let _ = feather.win.Api.free(a) }
+    0
+}
+
+priv fn empty() -> Completion { Completion { sample: 0, pts: 0, hr: 0, stream: 0, flags: 0, valid: 0, thread: 0 } }
+
+priv fn guard(obj: u64) -> u64 needs { std.Unsafe, Events } {
+    let lock = std.ffi.Ptr.from_raw<u64>(obj + 8).read()
+    Events.enter(lock)
+    lock
+}
+
+pub fn ready_event(obj: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(obj + 16).read() }
+pub fn flush_event(obj: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(obj + 24).read() }
+
+pub fn take(obj: u64) -> Completion needs { std.Unsafe, Events } {
+    let lock = guard(obj)
+    defer Events.leave(lock)
+    let ptr = std.ffi.MutPtr.from_raw<Shared>(obj)
+    let state = ptr.read()
+    let result = state.result
+    state.result = empty()
+    ptr.write(move state)
+    result
+}
+
+priv fn add_ref(obj: u64) -> u32 needs { std.Unsafe, Events } {
+    let lock = guard(obj)
+    defer Events.leave(lock)
+    let ptr = std.ffi.MutPtr.from_raw<Shared>(obj)
+    let state = ptr.read()
+    state.refs += 1
+    let n = state.refs
+    ptr.write(move state)
+    n
+}
+
+@c_fn("feather_reader_qi")
+pub fn cb_qi(obj: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Events } {
+        if out == 0 || iid == 0 { return -2147467261 }
+        let dest = std.ffi.MutPtr.from_raw<u64>(out)
+        dest.write(0)
+        let g = std.ffi.Ptr.from_raw<feather.com.Guid>(iid).read()
+        if supported_iid(g) {
+            let _ = add_ref(obj)
+            dest.write(obj)
+            return 0
+        }
+        -2147467262
+    }
+}
+
+priv fn supported_iid(g: feather.com.Guid) -> bool {
+    let head = (g.a == 0 && g.b == 0 && g.c == 0 && g.d0 == 0xc0 && g.d1 == 0 && g.d2 == 0 && g.d3 == 0 && g.d4 == 0 && g.d5 == 0 && g.d6 == 0 && g.d7 == 0x46)
+    let callback = (g.a == 0xdeec8d99 && g.b == 0xfa1d && g.c == 0x4d82 && g.d0 == 0x84 && g.d1 == 0xc2 && g.d2 == 0x2c && g.d3 == 0x89 && g.d4 == 0x69 && g.d5 == 0x94 && g.d6 == 0x48 && g.d7 == 0x67)
+    head || callback
+}
+
+test "callback supports only IUnknown and IMFSourceReaderCallback" {
+    assert supported_iid(feather.com.guid(0, 0, 0, 0xc000000000000046))
+    assert supported_iid(feather.com.guid(0xdeec8d99, 0xfa1d, 0x4d82, 0x84c22c8969944867))
+    assert !supported_iid(feather.com.guid(0xdeec8d99, 0xfa1d, 0x4d82, 0x84c22c8969944866))
+    assert std.mem.size_of<Vtable>() == 48
+    assert std.mem.align_of<Vtable>() == 8
+}
+
+@c_fn("feather_reader_add")
+pub fn cb_add(obj: u64) -> u32 {
+    provide { std.Unsafe, Events } { add_ref(obj) }
+}
+
+pub fn drop(obj: u64) -> u32 needs { std.Unsafe, Events, feather.win.Api, feather.com.Call } {
+    let lock = guard(obj)
+    let ptr = std.ffi.MutPtr.from_raw<Shared>(obj)
+    let state = ptr.read()
+    state.refs -= 1
+    let n = state.refs
+    if n != 0 { ptr.write(move state) }
+    Events.leave(lock)
+    if n == 0 {
+        feather.com.release(state.result.sample)
+        let _ = feather.win.Api.close_handle(state.flushed)
+        let _ = feather.win.Api.close_handle(state.ready)
+        Events.destroy(lock)
+        let _ = feather.win.Api.free(lock)
+        let _ = feather.win.Api.free(state.table)
+        let _ = feather.win.Api.free(obj)
+    }
+    n
+}
+
+@c_fn("feather_reader_release")
+pub fn cb_release(obj: u64) -> u32 {
+    provide { std.Unsafe } { provide { Events, feather.win.Api, feather.com.Call } { drop(obj) } }
+}
+
+@c_fn("feather_reader_sample")
+pub fn cb_sample(obj: u64, hr: i32, stream: u32, flags: u32, pts: i64, sample: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Events, feather.win.Api, feather.com.Call } {
+            if sample != 0 { let _ = feather.com.Call.drop_ref(feather.com.slot(sample, 1), sample) }
+            let lock = guard(obj)
+            let ptr = std.ffi.MutPtr.from_raw<Shared>(obj)
+            let state = ptr.read()
+            let duplicate = state.result.valid != 0
+            if duplicate {
+                state.duplicates += 1
+            } else {
+                state.result = Completion { sample, pts, hr, stream, flags, valid: 1, thread: feather.win.Api.thread() }
+            }
+            let event = state.ready
+            ptr.write(move state)
+            let _ = Events.set(event)
+            Events.leave(lock)
+            if duplicate { feather.com.release(sample) }
+            0
+        }
+    }
+}
+
+@c_fn("feather_reader_flush")
+pub fn cb_flush(obj: u64, _stream: u32) -> i32 {
+    provide { std.Unsafe, Events } {
+        let _ = Events.set(flush_event(obj))
+        0
+    }
+}
+
+// Diagnostic: stream events are not part of the read-credit channel.
+@c_fn("feather_reader_event")
+pub fn cb_event(_obj: u64, _stream: u32, _event: u64) -> i32 { 0 }

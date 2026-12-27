@@ -1,0 +1,47 @@
+namespace feather.async_read
+
+pub fn smoke(reader: u64, callback: u64) -> u32 needs { std.Unsafe, feather.com.Call, feather.callback.Events, feather.win.Api, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let read = feather.com.slot(reader, 9)
+    let hr = feather.com.Call.read_async(read, reader, 0xfffffffc, 0, 0, 0, 0, 0)
+    if hr < 0 { return error("queue async read", hr)? }
+    // This CLI waits off the UI path. No timeout authorizes release with native work in flight.
+    wait_owned(feather.callback.ready_event(callback))
+    let first = feather.callback.take(callback)
+    feather.com.release(first.sample)
+    if first.valid != 1 || first.hr < 0 || first.thread == feather.win.Api.thread() || first.thread == 0 {
+        return error("async callback delivery", first.hr)?
+    }
+    hr = feather.com.Call.read_async(read, reader, 0xfffffffc, 0, 0, 0, 0, 0)
+    if hr < 0 { return error("queue read before flush", hr)? }
+    hr = feather.com.Call.flush_reader(feather.com.slot(reader, 10), reader, 0xfffffffe)
+    if hr < 0 {
+        wait_owned(feather.callback.ready_event(callback))
+        let failed = feather.callback.take(callback)
+        feather.com.release(failed.sample)
+        return error("async Flush", hr)?
+    }
+    wait_owned(feather.callback.flush_event(callback))
+    let residual = feather.callback.take(callback)
+    feather.com.release(residual.sample)
+    std.sys.Stdio.write_out("Async reader smoke: callback_thread=${first.thread} owner_thread=${feather.win.Api.thread()} first_flags=${first.flags} OnFlush acknowledged; residual_completion=${residual.valid}\n")?
+    0
+}
+
+pub fn cancel(reader: u64, callback: u64) -> i32 needs { std.Unsafe, feather.com.Call, feather.callback.Events, feather.win.Api, feather.render.Gpu } {
+    let hr = feather.com.Call.flush_reader(feather.com.slot(reader, 10), reader, 0xfffffffe)
+    if hr >= 0 { wait_owned(feather.callback.flush_event(callback)) }
+    else { wait_owned(feather.callback.ready_event(callback)) }
+    let done = feather.callback.take(callback)
+    feather.com.release(done.sample)
+    hr
+}
+
+priv fn wait_owned(event: u64) needs { feather.win.Api, feather.render.Gpu } {
+    // WAIT_FAILED is not a completion. Retain native ownership if an invariant fails.
+    while feather.win.Api.wait(event, 0xffffffff) != 0 { feather.render.Gpu.sleep(64) }
+}
+
+priv fn error(stage: str, hr: i32) -> u32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Async reader FAIL: ${stage} HRESULT=${hr}\n")?
+    41
+}

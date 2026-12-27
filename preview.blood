@@ -1,0 +1,178 @@
+namespace feather.preview
+
+@repr(C) @derive(Copy)
+pub struct Control { path: u64, hwnd: u64, stop: u64, pause: u64, resume: u64, hidden: u32, variant: u32, stage: u32 }
+
+pub extern service Preview {
+    fn mutex(attrs: u64, owner: i32, name: std.ffi.CStr) -> u64 = "CreateMutexA"
+    fn reset(event: u64) -> i32 = "ResetEvent"
+    fn session_register(hwnd: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    fn session_unregister(hwnd: u64) -> i32 = "WTSUnRegisterSessionNotification"
+    fn power_register(hwnd: u64, setting: feather.com.Guid, flags: u32) -> u64 = "RegisterPowerSettingNotification"
+    fn power_unregister(h: u64) -> i32 = "UnregisterPowerSettingNotification"
+    @c_symbol("feather_preview_worker")
+    fn entry() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+@c_fn("feather_preview_worker")
+pub fn worker(param: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { std.sys.SystemStdio, feather.win.Api, feather.media.Mf, feather.com.Call, feather.render.Gpu, feather.callback.Events, feather.playback.Seek } {
+            let control = std.ffi.Ptr.from_raw<Control>(param).read()
+            try {
+                let rc = feather.media.probe(control.path, 3, control)?
+                if rc == 68 && control.variant == 6 {
+                    // The unsupported/no-stable-profile check runs before type negotiation and
+                    // before any ReadSample. Old reader/manager/COM are already closed here.
+                    control.variant = 0
+                    rc = feather.media.probe(control.path, 3, control)?
+                }
+                if rc == 0 && control.stage == 8 { feather.diagnostic.hold(8, 0, 0, 0)? }
+                rc
+            } catch { std.sys.IoError { .. } => 62u32 }
+        }
+    }
+}
+
+pub fn blank() -> Control { Control { path: 0, hwnd: 0, stop: 0, pause: 0, resume: 0, hidden: 0, variant: 0, stage: 9 } }
+
+pub fn window_input(param: u64, action: u32, lp: i64) needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview } {
+    let c = std.ffi.Ptr.from_raw<Control>(param).read()
+    if action != 0 {
+        if action == 2 && c.hidden == 0 { policy_ptr(param).add(1).write(1) }
+        let _ = feather.callback.Events.set(c.stop)
+    } else if (lp & 0x40000000) == 0 {
+        let manual = (policy_ptr(param).read() & 1) == 0
+        set_reason(param, 1, manual)
+        if manual && c.hidden != 0 && feather.win.Api.set_timer(c.hwnd, 1, if c.stage == 7 { 2400 } else { 150 }, 0) == 0 {
+            let _ = feather.callback.Events.set(c.stop)
+        }
+    }
+}
+
+pub fn test_resume(param: u64) needs { std.Unsafe, Preview, feather.callback.Events } {
+    let c = std.ffi.Ptr.from_raw<Control>(param).read()
+    if c.hidden != 0 { set_reason(param, 1, false) }
+}
+
+// The allocation tail is mutable only on the window-owning UI thread.
+// The worker can copy the immutable Control prefix without racing that state.
+priv fn policy_ptr(param: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(param + std.mem.size_of<Control>())
+}
+
+priv fn set_reason(param: u64, mask: u32, set: bool) needs { std.Unsafe, Preview, feather.callback.Events } {
+    let ptr = policy_ptr(param)
+    let c = std.ffi.Ptr.from_raw<Control>(param).read()
+    let old = ptr.read()
+    let reasons = if set { old | mask } else { old & ~mask }
+    if old == 0 && reasons != 0 {
+        let _ = Preview.reset(c.resume)
+        let _ = feather.callback.Events.set(c.pause)
+    } else if old != 0 && reasons == 0 {
+        let _ = Preview.reset(c.pause)
+        let _ = feather.callback.Events.set(c.resume)
+    }
+    ptr.write(reasons)
+}
+
+pub fn system_event(param: u64, msg: u32, wp: u64, lp: i64) needs { std.Unsafe, Preview, feather.callback.Events } {
+    if msg == 0x02b1 && (wp == 7 || wp == 8) { set_reason(param, 2, wp == 7) }
+    if msg == 5 { set_reason(param, 16, wp == 1) }
+    if msg == 0x218 {
+        if wp == 4 || wp == 18 { set_reason(param, 4, wp == 4) }
+        if wp == 0x8013 && lp != 0 {
+            let addr = lp.to_u64()
+            let id = std.ffi.Ptr.from_raw<feather.com.Guid>(addr).read()
+            let count = std.ffi.Ptr.from_raw<u32>(addr + 16).read()
+            if id.a == 0x6fe69556 && id.b == 0x704a && id.c == 0x47a0 && id.d0 == 0x8f && id.d1 == 0x24 && id.d2 == 0xc2 && id.d3 == 0x8d && id.d4 == 0x93 && id.d5 == 0x6f && id.d6 == 0xda && id.d7 == 0x47 && count == 4 {
+                let state = std.ffi.Ptr.from_raw<u32>(addr + 20).read()
+                if state <= 2 { set_reason(param, 8, state == 0) }
+            }
+        }
+    }
+}
+
+pub fn run(path: u64, hidden: bool) -> u32 needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    options(path, hidden, 6, 9)?
+}
+
+pub fn options(path: u64, hidden: bool, variant: u32, stage: u32) -> u32 needs { std.Unsafe, feather.win.Api, feather.callback.Events, Preview, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let instance = Preview.mutex(0, 0, c"Local\\Feather.Preview")
+    let status = feather.win.Api.last_error()
+    if instance == 0 { return 60 }
+    defer { let _ = feather.win.Api.close_handle(instance) }
+    if status == 183 {
+        std.sys.Stdio.write_out("Feather preview is already running in this session.\n")?
+        return 65
+    }
+    defer feather.win.unregister()
+    let hwnd = feather.win.new_window(true)
+    if hwnd == 0 { return 60 }
+    defer { let _ = feather.win.Api.destroy(hwnd) }
+    let stop = feather.callback.Events.create(0, 1, 0, 0)
+    let pause = feather.callback.Events.create(0, 1, 0, 0)
+    let resume = feather.callback.Events.create(0, 1, 1, 0)
+    defer { if stop != 0 { let _ = feather.win.Api.close_handle(stop) } }
+    defer { if pause != 0 { let _ = feather.win.Api.close_handle(pause) } }
+    defer { if resume != 0 { let _ = feather.win.Api.close_handle(resume) } }
+    if stop == 0 || pause == 0 || resume == 0 { return 60 }
+    let data = feather.win.Api.alloc(0, std.mem.size_of<Control>() + 8)
+    if data == 0 { return 60 }
+    defer { let _ = feather.win.Api.free(data) }
+    let c = Control { path, hwnd, stop, pause, resume, hidden: if hidden { 1 } else { 0 }, variant, stage }
+    std.ffi.MutPtr.from_raw<Control>(data).write(move c)
+    policy_ptr(data).write(0)
+    policy_ptr(data).add(1).write(0)
+    let _ = feather.win.Api.set_user_data(hwnd, -21, data)
+    defer { let _ = feather.win.Api.set_user_data(hwnd, -21, 0) }
+    if feather.win.Api.user_data(hwnd, -21) != data { return 60 }
+    let session = !hidden && Preview.session_register(hwnd, 0) != 0
+    defer { if session { let _ = Preview.session_unregister(hwnd) } }
+    let power = if hidden { 0u64 } else { Preview.power_register(hwnd, feather.com.guid(0x6fe69556, 0x704a, 0x47a0, 0x8f24c28d936fda47), 0) }
+    defer { if power != 0 { let _ = Preview.power_unregister(power) } }
+    if !hidden && (!session || power == 0) { std.sys.Stdio.write_out("Warning: session/display notification unavailable; policy coverage reduced\n")? }
+    let thread = feather.win.Api.create_thread(0, 0, Preview.entry(), data, 0, 0)
+    if thread == 0 { return 61 }
+    defer { let _ = feather.win.Api.close_handle(thread) }
+    if !hidden { let _ = feather.win.Api.show(hwnd, 4) }
+    let msg = feather.win.Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_data: 0 }
+    let handles: [u64; 1] = [thread]
+    loop {
+        let result = feather.win.Api.wait_ui(1, handles, 0xffffffff, 0x04ff, 4)
+        if result == 0 { break }
+        for _ in 0..64 {
+            if feather.win.Api.peek(mut msg, 0, 0, 0, 1) == 0 { break }
+            if msg.message == 0x12 { let _ = feather.callback.Events.set(stop) }
+            else { let _ = feather.win.Api.translate(msg); let _ = feather.win.Api.dispatch(msg) }
+        }
+        if result != 1 { feather.render.Gpu.sleep(20) }
+    }
+    let code = feather.com.Word { value: 0 }
+    if feather.win.Api.thread_exit(thread, mut code) == 0 { return 61 }
+    if code.value != 0 { std.sys.Stdio.write_out("Preview worker failed: exit=${code.value}\n")? }
+    if code.value == 0 && policy_ptr(data).add(1).read() != 0 { return 66 }
+    code.value
+}
+
+// Sleeps without decode/present while manually paused. Submissions already in
+// flight may retire before the pause is observed. Restore media-clock offset.
+pub fn wait_due(c: Control, base: u64, offset: u64) -> u64 needs { feather.win.Api } {
+    let active = [c.stop, c.pause]
+    let paused = [c.stop, c.resume]
+    let adjusted = base
+    loop {
+        let now = feather.win.Api.tick()
+        let due = adjusted + offset
+        let wait = if due <= now { 0 } else { std.num.min(due - now, 60000u64).to_u32() }
+        let rc = feather.win.Api.wait_many(2, active, 0, wait)
+        if rc == 0 { return 0 }
+        if rc == 258 && feather.win.Api.tick() >= due { return adjusted }
+        if rc == 1 {
+            let begin = feather.win.Api.tick()
+            if feather.win.Api.wait_many(2, paused, 0, 0xffffffff) != 1 { return 0 }
+            adjusted += feather.win.Api.tick() - begin
+        } else if rc != 258 { return 0 }
+    }
+    0
+}

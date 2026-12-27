@@ -1,0 +1,50 @@
+namespace feather.desktop
+
+pub extern service Shell {
+    fn shell() -> u64 = "GetShellWindow"
+    fn top(parent: u64) -> u64 = "GetTopWindow"
+    fn next(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    fn pid(hwnd: u64, mut pid: feather.com.Word) -> u32 = "GetWindowThreadProcessId"
+    fn class_name(hwnd: u64, @ptr mut name: [u16], size: i32) -> i32 = "GetClassNameW"
+    fn child(parent: u64, after: u64, @ptr clazz: [u16], caption: u64) -> u64 = "FindWindowExW"
+}
+
+priv fn is_class(hwnd: u64, text: str) -> bool needs { Shell } {
+    let buf: [u16; 32] = [0; 32]
+    let n = Shell.class_name(hwnd, mut buf, 32)
+    if n <= 0 || n.to_u64() != text.len() { return false }
+    for i in 0..text.len() { if buf[i] != text.byte(i).to_u16() { return false } }
+    true
+}
+
+// Read-only capability discovery. An arbitrary WorkerW is NOT a safe host.
+// Never send undocumented Explorer messages or SetParent from this command.
+pub fn probe() -> u32 needs { Shell, std.sys.Stdio } fails { std.sys.IoError } {
+    let shell = Shell.shell()
+    let owner = feather.com.Word { value: 0 }
+    if shell == 0 || Shell.pid(shell, mut owner) == 0 || owner.value == 0 {
+        std.sys.Stdio.write_out("Desktop probe: INCONCLUSIVE, no identifiable shell window\n")?
+        return 71
+    }
+    let view: [u16; 16] = [83,72,69,76,76,68,76,76,95,68,101,102,86,105,101,119]
+    let terminated: [u16; 17] = [view[0],view[1],view[2],view[3],view[4],view[5],view[6],view[7],view[8],view[9],view[10],view[11],view[12],view[13],view[14],view[15],0]
+    let hwnd = Shell.top(0)
+    let icon_host = 0u64
+    let candidate = 0u64
+    for _ in 0..2048 {
+        if hwnd == 0 { break }
+        let pid = feather.com.Word { value: 0 }
+        if Shell.pid(hwnd, mut pid) != 0 && pid.value == owner.value {
+            let worker = is_class(hwnd, "WorkerW")
+            if worker || is_class(hwnd, "Progman") {
+                let has_icons = Shell.child(hwnd, 0, terminated, 0) != 0
+                if has_icons { icon_host = hwnd }
+                else if worker && icon_host != 0 { candidate = hwnd; break }
+            }
+        }
+        hwnd = Shell.next(hwnd, 2)
+    }
+    std.sys.Stdio.write_out("Desktop probe: shell_pid=${owner.value} icon_host=${icon_host} worker_behind_icons=${candidate}; read-only, no attach\n")?
+    if icon_host == 0 || candidate == 0 { return 71 }
+    0
+}

@@ -1,0 +1,79 @@
+namespace feather
+
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { feather.win.Api, feather.media.Mf, feather.com.Call, feather.render.Gpu, feather.callback.Events, feather.preview.Preview, feather.playback.Seek, feather.desktop.Shell, feather.picker.FileDialog } {
+            let code = run()?
+            if code != 0 { feather.win.Api.exit_process(code) }
+        }
+    }
+}
+
+priv fn run() -> u32 needs { feather.win.Api, std.Unsafe, std.sys.Stdio, feather.media.Mf, feather.com.Call, feather.render.Gpu, feather.callback.Events, feather.preview.Preview, feather.playback.Seek, feather.desktop.Shell, feather.picker.FileDialog } fails { std.sys.IoError } {
+    let count = feather.com.Word { value: 0 }
+    let argv = feather.win.Api.argv(feather.win.Api.command_line(), mut count)
+    if argv == 0 { return 10 }
+    defer { let _ = feather.win.Api.free(argv) }
+    if count.value == 1 {
+        let code = feather.win.window_check()
+        if code != 0 {
+            let native = feather.win.Api.last_error()
+            std.sys.Stdio.write_out("Win32 window smoke failed: step=${code} last_error=${native}\n")?
+            return code
+        }
+        std.sys.Stdio.write_out("Win32 window smoke PASS\n")?
+        let worker = feather.win.thread_check()
+        if worker != 0 {
+            std.sys.Stdio.write_out("Win32 native thread/COM FAIL: step=${worker}\n")?
+            return worker
+        }
+        std.sys.Stdio.write_out("Win32 native thread/COM smoke PASS\n")?
+        return 0
+    }
+    let args = std.ffi.Ptr.from_raw<u64>(argv)
+    if count.value == 2 && wide_equals(args.read_at(1), "--open") { return feather.picker.choose()? }
+    if count.value == 2 && wide_equals(args.read_at(1), "--desktop-probe") { return feather.desktop.probe()? }
+    if count.value == 4 && (wide_equals(args.read_at(1), "--stage") || wide_equals(args.read_at(1), "--stage-low-latency")) {
+        let digit = std.ffi.Ptr.from_raw<u16>(args.read_at(2))
+        let n = digit.read()
+        if n < 48 || n > 56 || digit.read_at(1) != 0 { return 11 }
+        let stage = (n - 48).to_u32()
+        if stage <= 1 { return feather.diagnostic.base(stage)? }
+        let variant = if wide_equals(args.read_at(1), "--stage-low-latency") { 3u32 } else { 1u32 }
+        return feather.preview.options(args.read_at(3), true, variant, stage)?
+    }
+    if count.value == 4 && wide_equals(args.read_at(1), "--replace-test") {
+        let first = feather.preview.run(args.read_at(2), true)?
+        if first != 0 { return first }
+        return feather.preview.run(args.read_at(3), true)?
+    }
+    if count.value == 3 {
+        let mode = args.read_at(1)
+        if wide_equals(mode, "--probe") { return feather.media.probe(args.read_at(2), 0, feather.preview.blank())? }
+        if wide_equals(mode, "--decode-probe") { return feather.media.probe(args.read_at(2), 1, feather.preview.blank())? }
+        if wide_equals(mode, "--preview") || wide_equals(mode, "--preview-standard") {
+            let variant = if wide_equals(mode, "--preview-standard") { 0u32 } else { 6u32 }
+            let result = feather.preview.options(args.read_at(2), false, variant, 9)?
+            if result == 66 { return feather.picker.choose()? }
+            return result
+        }
+        if wide_equals(mode, "--preview-test-direct") { return feather.preview.options(args.read_at(2), true, 0, 9)? }
+        if wide_equals(mode, "--preview-test-legacy") { return feather.preview.options(args.read_at(2), true, 1, 9)? }
+        if wide_equals(mode, "--preview-test-dxva") { return feather.preview.options(args.read_at(2), true, 2, 9)? }
+        if wide_equals(mode, "--preview-test-amd") { return feather.preview.options(args.read_at(2), true, 4, 9)? }
+        if wide_equals(mode, "--preview-test-low-latency") { return feather.preview.options(args.read_at(2), true, 3, 9)? }
+        if wide_equals(mode, "--preview-test") { return feather.preview.run(args.read_at(2), true)? }
+        if wide_equals(mode, "--async-probe") { return feather.media.probe(args.read_at(2), 2, feather.preview.blank())? }
+    }
+    std.sys.Stdio.write_out("Usage: Feather.exe [--probe | --decode-probe | --async-probe | --preview | --preview-standard | --preview-test LOCAL_VIDEO] or Feather.exe --open | --desktop-probe\n")?
+    11
+}
+
+priv fn wide_equals(addr: u64, text: str) -> bool needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u16>(addr)
+    for i in 0..text.len() {
+        if p.read_at(i) != text.byte(i).to_u16() { return false }
+    }
+    p.read_at(text.len()) == 0
+}

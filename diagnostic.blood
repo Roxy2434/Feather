@@ -1,0 +1,120 @@
+namespace feather.diagnostic
+
+@repr(C) @derive(Copy)
+pub struct AdapterDesc {
+    description: [u16; 128], vendor: u32, device: u32, subsystem: u32, revision: u32,
+    dedicated_video: u64, dedicated_system: u64, shared: u64, luid_lo: u32, luid_hi: i32
+}
+
+pub fn note(stage: u32, samples: u32, textures: u32, swap_buffers: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Stage S${stage}: app_samples=${samples} app_textures=${textures} swap_buffers=${swap_buffers} staging=0 pending=0 ready=0 gpu_in_flight=0\n")?
+}
+
+pub fn hold(stage: u32, samples: u32, textures: u32, swap_buffers: u32) needs { std.sys.Stdio, feather.render.Gpu } fails { std.sys.IoError } {
+    note(stage, samples, textures, swap_buffers)?
+    feather.render.Gpu.sleep(2400)
+}
+
+pub fn base(stage: u32) -> u32 needs { std.sys.Stdio, feather.render.Gpu, feather.win.Api } fails { std.sys.IoError } {
+    if stage == 0 { hold(0, 0, 0, 0)?; return 0 }
+    let hwnd = feather.win.hidden_window()
+    if hwnd == 0 { return 60 }
+    defer { let _ = feather.win.Api.destroy(hwnd) }
+    note(1, 0, 0, 0)?
+    let until = feather.win.Api.tick() + 2400
+    let msg = feather.win.Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_data: 0 }
+    let none: [u64; 0] = []
+    while feather.win.Api.tick() < until {
+        let _ = feather.win.Api.wait_ui(0, none, 100, 0x04ff, 4)
+        for _ in 0..64 {
+            if feather.win.Api.peek(mut msg, 0, 0, 0, 1) == 0 { break }
+            if msg.message == 0x12 { return 0 }
+            let _ = feather.win.Api.dispatch(msg)
+        }
+    }
+    0
+}
+
+pub fn adapter(dev: u64) needs { std.Unsafe, feather.com.Call, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.mem.size_of<AdapterDesc>() != 304 { return }
+    let dxgi = feather.com.Out { value: 0 }
+    let hr = feather.com.query(dev, feather.com.guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), mut dxgi)
+    if hr < 0 { return }
+    defer feather.com.release(dxgi.value)
+    let a = feather.com.Out { value: 0 }
+    hr = feather.com.Call.out(feather.com.slot(dxgi.value, 7), dxgi.value, mut a)
+    if hr < 0 { return }
+    defer feather.com.release(a.value)
+    let desc = AdapterDesc { description: [0; 128], vendor: 0, device: 0, subsystem: 0, revision: 0, dedicated_video: 0, dedicated_system: 0, shared: 0, luid_lo: 0, luid_hi: 0 }
+    hr = feather.render.Gpu.adapter_desc(feather.com.slot(a.value, 8), a.value, mut desc)
+    if hr >= 0 { std.sys.Stdio.write_out("Adapter vendor=${desc.vendor} device=${desc.device} luid_hi=${desc.luid_hi} luid_lo=${desc.luid_lo}\n")? }
+}
+
+pub fn types(reader: u64, stream: u32) needs { std.Unsafe, feather.com.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    let ty = feather.com.Out { value: 0 }
+    let hr = feather.com.Call.native_type(feather.com.slot(reader, 5), reader, stream, 0, mut ty)
+    if hr >= 0 {
+        defer feather.com.release(ty.value)
+        subtype(ty.value, "native")?
+    }
+    hr = feather.com.Call.indexed_out(feather.com.slot(reader, 6), reader, stream, mut ty)
+    if hr >= 0 {
+        defer feather.com.release(ty.value)
+        subtype(ty.value, "negotiated")?
+    }
+}
+
+priv fn subtype(ty: u64, label: str) needs { std.Unsafe, feather.com.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = feather.com.guid(0, 0, 0, 0)
+    let key = feather.com.guid(0xf7e34c9a, 0x42e8, 0x4714, 0xb74bcb29d72c35e5)
+    let hr = feather.com.Call.get_guid(feather.com.slot(ty, 10), ty, key, mut sub)
+    if hr >= 0 {
+        let get = feather.com.slot(ty, 7)
+        let p = feather.com.Word { value: 0 }
+        let m = feather.com.Word { value: 0 }
+        let t = feather.com.Word { value: 0 }
+        let ph = feather.com.Call.get_word(get, ty, feather.com.guid(0xad76a80b, 0x2d5c, 0x4e0b, 0xb37564e520137036), mut p)
+        let mh = feather.com.Call.get_word(get, ty, feather.com.guid(0x3e23d450, 0x2c75, 0x4d25, 0xa00eb91670d12327), mut m)
+        let th = feather.com.Call.get_word(get, ty, feather.com.guid(0x5fb0fce9, 0xbe5c, 0x4935, 0xa811ec838f8eed93), mut t)
+        std.sys.Stdio.write_out("Media type ${label} subtype_data1=${sub.a} profile=${p.value}/${ph} matrix=${m.value}/${mh} transfer=${t.value}/${th}\n")?
+    }
+}
+
+pub fn first_frame(reader: u64, stream: u32, sample: u64, pts: i64) needs { std.Unsafe, feather.com.Call, feather.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    types(reader, stream)?
+    let buffer = feather.com.Out { value: 0 }
+    let hr = feather.com.Call.indexed_out(feather.com.slot(sample, 40), sample, 0, mut buffer)
+    if hr < 0 { return }
+    defer feather.com.release(buffer.value)
+    let dxgi = feather.com.Out { value: 0 }
+    hr = feather.com.query(buffer.value, feather.com.guid(0xe7174cfa, 0x1c9e, 0x48b1, 0x8866626226bfc258), mut dxgi)
+    if hr < 0 { std.sys.Stdio.write_out("First sample not DXGI: HRESULT=${hr}\n")?; return }
+    defer feather.com.release(dxgi.value)
+    let tex = feather.com.Out { value: 0 }
+    hr = feather.com.Call.qi(feather.com.slot(dxgi.value, 3), dxgi.value, feather.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), mut tex)
+    if hr < 0 { return }
+    defer feather.com.release(tex.value)
+    let desc = feather.render.Texture { w: 0, h: 0, mips: 0, array_size: 0, format: 0, samples: 0, quality: 0, usage: 0, bind: 0, cpu: 0, misc: 0 }
+    feather.render.Gpu.get_desc(feather.com.slot(tex.value, 10), tex.value, mut desc)
+    std.sys.Stdio.write_out("First sample DXGI ${desc.w}x${desc.h} format=${desc.format} texture_array=${desc.array_size} bind=${desc.bind} cpu_access=${desc.cpu} pts_100ns=${pts}\n")?
+    let ext = feather.com.Out { value: 0 }
+    hr = feather.com.query(reader, feather.com.guid(0x7b981cf0, 0x560e, 0x4116, 0x9875b099895f23d7), mut ext)
+    if hr < 0 { return }
+    defer feather.com.release(ext.value)
+    for i in 0..8 {
+        let out = feather.com.Out { value: 0 }
+        let cat = feather.com.guid(0, 0, 0, 0)
+        hr = feather.com.Call.transform(feather.com.slot(ext.value, 16), ext.value, stream, i.to_u32(), mut cat, mut out)
+        if hr < 0 { break }
+        defer feather.com.release(out.value)
+        let attrs = feather.com.Out { value: 0 }
+        hr = feather.com.Call.out(feather.com.slot(out.value, 8), out.value, mut attrs)
+        if hr < 0 { continue }
+        defer feather.com.release(attrs.value)
+        let cls = feather.com.guid(0, 0, 0, 0)
+        let cls_hr = feather.com.Call.get_guid(feather.com.slot(attrs.value, 10), attrs.value, feather.com.guid(0x6821c42b, 0x65a4, 0x4e82, 0x99bc9a88205ecd0c), mut cls)
+        let len = feather.com.Word { value: 0 }
+        let hw_hr = feather.com.Call.get_word(feather.com.slot(attrs.value, 11), attrs.value, feather.com.guid(0x2fb866ac, 0xb078, 0x4942, 0xab6c003d05cda674), mut len)
+        std.sys.Stdio.write_out("Transform ${i} category=${cat.a} clsid_data1=${cls.a} clsid_hr=${cls_hr} hardware_url_length=${len.value} hardware_url_hr=${hw_hr}\n")?
+    }
+}

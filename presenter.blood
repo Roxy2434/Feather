@@ -1,0 +1,167 @@
+namespace feather.presenter
+
+@derive(Copy)
+pub struct Plan { video: u64, vc: u64, enumerator: u64, vp: u64, target: u64, output: u64, query: u64, swap: u64, ctx4: u64, fence: u64, complete: u64, w: u32, h: u32 }
+
+pub fn empty() -> Plan { Plan { video: 0, vc: 0, enumerator: 0, vp: 0, target: 0, output: 0, query: 0, swap: 0, ctx4: 0, fence: 0, complete: 0, w: 0, h: 0 } }
+
+pub fn close(p: Plan) needs { std.Unsafe, feather.com.Call, feather.win.Api } {
+    feather.com.release(p.swap)
+    feather.com.release(p.fence)
+    if p.complete != 0 { let _ = feather.win.Api.close_handle(p.complete) }
+    feather.com.release(p.ctx4)
+    feather.com.release(p.query)
+    feather.com.release(p.output)
+    feather.com.release(p.target)
+    feather.com.release(p.vp)
+    feather.com.release(p.enumerator)
+    feather.com.release(p.vc)
+    feather.com.release(p.video)
+}
+
+pub fn setup(mut p: Plan, dev: u64, ctx: u64, hwnd: u64, w: u32, h: u32, num: u32, den: u32, legacy: bool) -> i32 needs { feather.render.Gpu, feather.com.Call, std.Unsafe, feather.win.Api, feather.callback.Events } {
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 || w > 7680 || h > 4320 || num == 0 || den == 0 { return -2147024809 }
+    let o = feather.com.Out { value: 0 }
+    let hr = feather.com.query(dev, feather.com.guid(0x10ec4d5b, 0x975a, 0x4689, 0xb9e4d0aac30fe333), mut o)
+    if hr < 0 { return hr }
+    p.video = o.value
+    hr = feather.com.query(ctx, feather.com.guid(0x61f21c45, 0x3c0e, 0x4a74, 0x9cea67100d9ad5e4), mut o)
+    if hr < 0 { return hr }
+    p.vc = o.value
+    let content = feather.render.Content { frame_format: 0, in_num: num, in_den: den, iw: w, ih: h, out_num: num, out_den: den, ow: w, oh: h, usage: 0 }
+    hr = feather.render.Gpu.enumerator(feather.com.slot(p.video, 10), p.video, content, mut o)
+    if hr < 0 { return hr }
+    p.enumerator = o.value
+    hr = feather.render.Gpu.processor(feather.com.slot(p.video, 4), p.video, p.enumerator, 0, mut o)
+    if hr < 0 { return hr }
+    p.vp = o.value
+    hr = feather.render.Gpu.make_query(feather.com.slot(dev, 24), dev, feather.render.Query { kind: 0, misc: 0 }, mut o)
+    if hr < 0 { return hr }
+    p.query = o.value
+    hr = feather.com.query(ctx, feather.com.guid(0x917600da, 0xf58c, 0x4c33, 0x98d83e15b390fa24), mut o)
+    if hr < 0 { return hr }
+    p.ctx4 = o.value
+    let dev5 = feather.com.Out { value: 0 }
+    hr = feather.com.query(dev, feather.com.guid(0x8ffde202, 0xa0e7, 0x45df, 0x9e01e837801b5ea0), mut dev5)
+    if hr < 0 { return hr }
+    defer feather.com.release(dev5.value)
+    let fence_iid = feather.com.guid(0xaffde9d1, 0x1df7, 0x4bb7, 0x8a340f46251dab80)
+    hr = feather.render.Gpu.make_fence(feather.com.slot(dev5.value, 68), dev5.value, 0, 0, fence_iid, mut o)
+    if hr < 0 { return hr }
+    p.fence = o.value
+    p.complete = feather.callback.Events.create(0, 0, 0, 0)
+    if p.complete == 0 { return -2147467259 }
+    let vc = p.vc
+    feather.render.Gpu.set_source(feather.com.slot(vc, 30), vc, p.vp, 0, 1, feather.render.Rect { left: 0, top: 0, right: w.to_i32(), bottom: h.to_i32() })
+    feather.render.Gpu.stream_mode(feather.com.slot(vc, 37), vc, p.vp, 0, 0)
+    feather.render.Gpu.stream_color(feather.com.slot(vc, 28), vc, p.vp, 0, feather.com.Word { value: 20 })
+    feather.render.Gpu.output_color(feather.com.slot(vc, 15), vc, p.vp, feather.com.Word { value: 0 })
+    hr = feather.render.make_swap(dev, hwnd, w, h, mut o)
+    if hr < 0 { return hr }
+    p.swap = o.value
+    p.w = w
+    p.h = h
+    if !legacy {
+        let back = feather.com.Out { value: 0 }
+        hr = backbuffer(p.swap, mut back)
+        if hr < 0 { return hr }
+        defer feather.com.release(back.value)
+        let view = feather.com.Out { value: 0 }
+        hr = output_view(p, back.value, mut view)
+        if hr >= 0 {
+            feather.com.release(view.value)
+            return 0
+        }
+        // Only a capability rejection selects the fallback. Surface OOM and
+        // device errors rather than growing memory on a failing device.
+        if hr != -2147024809 && hr != -2005270524 && hr != -2147467263 { return hr }
+    }
+    setup_legacy(mut p, dev, w, h)
+}
+
+priv fn setup_legacy(mut p: Plan, dev: u64, w: u32, h: u32) -> i32 needs { feather.render.Gpu, std.Unsafe } {
+    let o = feather.com.Out { value: 0 }
+    let t = feather.render.Texture { w, h, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 0, bind: 32, cpu: 0, misc: 0 }
+    let hr = feather.render.Gpu.texture(feather.com.slot(dev, 5), dev, t, 0, mut o)
+    if hr < 0 { return hr }
+    p.target = o.value
+    hr = output_view(p, p.target, mut o)
+    if hr < 0 { return hr }
+    p.output = o.value
+    0
+}
+
+pub fn backbuffer(swap: u64, mut back: feather.com.Out) -> i32 needs { feather.render.Gpu, std.Unsafe } {
+    feather.render.Gpu.get_buffer(feather.com.slot(swap, 9), swap, 0, feather.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), mut back)
+}
+
+priv fn output_view(p: Plan, tex: u64, mut view: feather.com.Out) -> i32 needs { feather.render.Gpu, std.Unsafe } {
+    let desc = feather.render.Output { dimension: 1, mip: 0, first_slice: 0, array_size: 0 }
+    feather.render.Gpu.output_view(feather.com.slot(p.video, 9), p.video, tex, p.enumerator, desc, mut view)
+}
+
+// Called with an owned originating sample held by the session. At most one
+// frame is in flight; fence (or event-query drain on failure) retires all GPU reads.
+// No backbuffer views survive this function or are retained across Present.
+pub fn submit(p: Plan, dev: u64, ctx: u64, sample: u64, sequence: u64) -> i32 needs { feather.render.Gpu, feather.com.Call, std.Unsafe, feather.win.Api } {
+    let buffer = feather.com.Out { value: 0 }
+    let hr = feather.com.Call.indexed_out(feather.com.slot(sample, 40), sample, 0, mut buffer)
+    if hr < 0 { return hr }
+    defer feather.com.release(buffer.value)
+    let dxgi = feather.com.Out { value: 0 }
+    hr = feather.com.query(buffer.value, feather.com.guid(0xe7174cfa, 0x1c9e, 0x48b1, 0x8866626226bfc258), mut dxgi)
+    if hr < 0 { return hr }
+    defer feather.com.release(dxgi.value)
+    let texture = feather.com.Out { value: 0 }
+    let iid = feather.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c)
+    hr = feather.com.Call.qi(feather.com.slot(dxgi.value, 3), dxgi.value, iid, mut texture)
+    if hr < 0 { return hr }
+    defer feather.com.release(texture.value)
+    let index = feather.com.Word { value: 0 }
+    hr = feather.com.Call.subresource(feather.com.slot(dxgi.value, 4), dxgi.value, mut index)
+    if hr < 0 { return hr }
+    let input = feather.com.Out { value: 0 }
+    let iv = feather.render.Input { fourcc: 0, dimension: 1, mip: 0, slice: index.value }
+    hr = feather.render.Gpu.input_view(feather.com.slot(p.video, 8), p.video, texture.value, p.enumerator, iv, mut input)
+    if hr < 0 { return hr }
+    defer feather.com.release(input.value)
+    let back = feather.com.Out { value: 0 }
+    hr = backbuffer(p.swap, mut back)
+    if hr < 0 { return hr }
+    defer feather.com.release(back.value)
+    let direct = feather.com.Out { value: 0 }
+    if p.target == 0 {
+        hr = output_view(p, back.value, mut direct)
+        if hr < 0 { return hr }
+    }
+    defer feather.com.release(direct.value)
+    let destination = if p.target == 0 { direct.value } else { p.output }
+    let packet = feather.render.Stream { enabled: 1, output_index: 0, field: 0, past_count: 0, future_count: 0, past: 0, input: input.value, future: 0, right_past: 0, right_input: 0, right_future: 0 }
+    hr = feather.render.Gpu.blt(feather.com.slot(p.vc, 53), p.vc, p.vp, destination, 0, 1, packet)
+    if hr >= 0 && p.target != 0 { feather.render.Gpu.copy(feather.com.slot(ctx, 47), ctx, back.value, p.target) }
+    let signal = feather.render.Gpu.signal(feather.com.slot(p.ctx4, 147), p.ctx4, p.fence, sequence)
+    let armed = if signal < 0 { signal } else { feather.render.Gpu.fence_event(feather.com.slot(p.fence, 9), p.fence, sequence, p.complete) }
+    if armed < 0 {
+        feather.render.Gpu.end(feather.com.slot(ctx, 28), ctx, p.query)
+        feather.render.Gpu.flush(feather.com.slot(ctx, 111), ctx)
+        let drain = feather.render.wait_for_completion(dev, ctx, p.query)
+        if drain < 0 { return drain }
+        return armed
+    }
+    feather.render.Gpu.flush(feather.com.slot(ctx, 111), ctx)
+    let wait = feather.win.Api.wait(p.complete, 0xffffffff)
+    let get = feather.com.slot(p.fence, 8)
+    loop {
+        let completed = feather.render.Gpu.completed(get, p.fence)
+        if completed >= sequence && completed != 0xffffffffffffffff { return hr }
+        let removed = feather.render.Gpu.removed(feather.com.slot(dev, 39), dev)
+        if removed < 0 { return removed }
+        // Rare inconsistent wake/invalid handle: no permission to free without completion.
+        feather.render.Gpu.sleep(if wait == 0 { 1 } else { 64 })
+    }
+    -2147467259
+}
+
+pub fn present(p: Plan) -> i32 needs { feather.render.Gpu, std.Unsafe } {
+    feather.render.Gpu.present(feather.com.slot(p.swap, 8), p.swap, 1, 0)
+}

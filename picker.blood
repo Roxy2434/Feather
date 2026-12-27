@@ -1,0 +1,37 @@
+namespace feather.picker
+
+// OPENFILENAMEW, Win64 SDK layout. Only pointers owned by this call are used.
+@repr(C) @derive(Copy)
+pub struct Dialog {
+    size: u32, owner: u64, instance: u64, filter: u64, custom_filter: u64,
+    max_custom: u32, filter_index: u32, file: u64, max_file: u32, file_title: u64,
+    max_title: u32, initial_dir: u64, title: u64, flags: u32, file_offset: u16,
+    extension: u16, default_ext: u64, custom: i64, hook: u64, template: u64,
+    reserved: u64, reserved_size: u32, flags_ex: u32
+}
+
+pub extern service FileDialog {
+    fn open(mut dialog: Dialog) -> i32 = "GetOpenFileNameW"
+    fn error() -> u32 = "CommDlgExtendedError"
+}
+
+// Only user-initiated entry points call this (never the diagnostics or background tests).
+pub fn choose() -> u32 needs { std.Unsafe, feather.win.Api, feather.callback.Events, feather.preview.Preview, feather.render.Gpu, std.sys.Stdio, FileDialog } fails { std.sys.IoError } {
+    if std.mem.size_of<Dialog>() != 152 || std.mem.align_of<Dialog>() != 8 { return 67 }
+    let path = feather.win.Api.alloc(0x40, 65536)
+    if path == 0 { return 67 }
+    defer { let _ = feather.win.Api.free(path) }
+    loop {
+        std.ffi.MutPtr.from_raw<u16>(path).write(0)
+        let dlg = Dialog { size: 152, owner: 0, instance: 0, filter: 0, custom_filter: 0, max_custom: 0, filter_index: 0, file: path, max_file: 32768, file_title: 0, max_title: 0, initial_dir: 0, title: 0, flags: 0x00881808, file_offset: 0, extension: 0, default_ext: 0, custom: 0, hook: 0, template: 0, reserved: 0, reserved_size: 0, flags_ex: 0 }
+        if FileDialog.open(mut dlg) == 0 {
+            let err = FileDialog.error()
+            if err == 0 { return 0 }
+            std.sys.Stdio.write_out("Choose video failed: CommDlgExtendedError=${err}\n")?
+            return 67
+        }
+        let result = feather.preview.run(path, false)?
+        if result != 66 { return result }
+    }
+    0
+}

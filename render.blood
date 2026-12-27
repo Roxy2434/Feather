@@ -1,0 +1,214 @@
+namespace feather.render
+
+@repr(C) @derive(Copy)
+pub struct Texture { w: u32, h: u32, mips: u32, array_size: u32, format: u32, samples: u32, quality: u32, usage: u32, bind: u32, cpu: u32, misc: u32 }
+@repr(C) @derive(Copy)
+pub struct Content { frame_format: u32, in_num: u32, in_den: u32, iw: u32, ih: u32, out_num: u32, out_den: u32, ow: u32, oh: u32, usage: u32 }
+@repr(C) @derive(Copy)
+pub struct Input { fourcc: u32, dimension: u32, mip: u32, slice: u32 }
+@repr(C) @derive(Copy)
+pub struct Output { dimension: u32, mip: u32, first_slice: u32, array_size: u32 }
+@repr(C) @derive(Copy)
+pub struct Stream { enabled: i32, output_index: u32, field: u32, past_count: u32, future_count: u32, past: u64, input: u64, future: u64, right_past: u64, right_input: u64, right_future: u64 }
+@repr(C) @derive(Copy)
+pub struct Mapped { data: u64, pitch: u32, depth_pitch: u32 }
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+@repr(C) @derive(Copy)
+pub struct Query { kind: u32, misc: u32 }
+@repr(C) @derive(Copy)
+pub struct SwapDesc { w: u32, h: u32, format: u32, stereo: i32, samples: u32, quality: u32, usage: u32, count: u32, scaling: u32, effect: u32, alpha: u32, flags: u32 }
+
+pub extern service Gpu {
+    fn sleep(ms: u32) = "Sleep"
+    @indirect fn adapter_desc(f: u64, obj: u64, mut out: feather.diagnostic.AdapterDesc) -> i32
+    @indirect fn get_desc(f: u64, obj: u64, mut desc: Texture)
+    @indirect fn texture(f: u64, obj: u64, desc: Texture, initial: u64, mut result: feather.com.Out) -> i32
+    @indirect fn enumerator(f: u64, obj: u64, desc: Content, mut result: feather.com.Out) -> i32
+    @indirect fn processor(f: u64, obj: u64, enumerator: u64, index: u32, mut result: feather.com.Out) -> i32
+    @indirect fn input_view(f: u64, obj: u64, texture: u64, enumerator: u64, desc: Input, mut result: feather.com.Out) -> i32
+    @indirect fn output_view(f: u64, obj: u64, texture: u64, enumerator: u64, desc: Output, mut result: feather.com.Out) -> i32
+    @indirect fn make_query(f: u64, obj: u64, desc: Query, mut result: feather.com.Out) -> i32
+    @indirect fn blt(f: u64, obj: u64, processor: u64, output: u64, frame: u32, count: u32, input: Stream) -> i32
+    @indirect fn set_source(f: u64, obj: u64, processor: u64, index: u32, enabled: i32, rect: Rect)
+    @indirect fn stream_mode(f: u64, obj: u64, processor: u64, index: u32, enabled: i32)
+    @indirect fn stream_color(f: u64, obj: u64, processor: u64, index: u32, bits: feather.com.Word)
+    @indirect fn output_color(f: u64, obj: u64, processor: u64, bits: feather.com.Word)
+    @indirect fn copy(f: u64, obj: u64, dest: u64, src: u64)
+    @indirect fn end(f: u64, obj: u64, query: u64)
+    @indirect fn flush(f: u64, obj: u64)
+    @indirect fn data(f: u64, obj: u64, query: u64, mut complete: feather.com.Word, size: u32, flags: u32) -> i32
+    @indirect fn removed(f: u64, obj: u64) -> i32
+    @indirect fn map(f: u64, obj: u64, texture: u64, subresource: u32, mode: u32, flags: u32, mut mapped: Mapped) -> i32
+    @indirect fn unmap(f: u64, obj: u64, texture: u64, subresource: u32)
+    @indirect fn create_swap(f: u64, obj: u64, dev: u64, hwnd: u64, desc: SwapDesc, fullscreen: u64, restrict_to: u64, mut result: feather.com.Out) -> i32
+    @indirect fn get_buffer(f: u64, obj: u64, index: u32, iid: feather.com.Guid, mut result: feather.com.Out) -> i32
+    @indirect fn present(f: u64, obj: u64, interval: u32, flags: u32) -> i32
+    @indirect fn association(f: u64, obj: u64, hwnd: u64, flags: u32) -> i32
+    @indirect fn make_fence(f: u64, obj: u64, initial: u64, flags: u32, iid: feather.com.Guid, mut result: feather.com.Out) -> i32
+    @indirect fn signal(f: u64, obj: u64, fence: u64, value: u64) -> i32
+    @indirect fn fence_event(f: u64, obj: u64, value: u64, event: u64) -> i32
+    @indirect fn completed(f: u64, obj: u64) -> u64
+}
+
+priv fn error(stage: str, hr: i32) -> u32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Video Processor probe FAIL: ${stage} HRESULT=${hr}\n")?
+    31
+}
+
+// Single-frame offscreen diagnostic. Caller owns the originating IMFSample
+// for the entire call. There is no renderer work outstanding on return.
+pub fn verify(dev: u64, ctx: u64, src: u64, subresource: u32, w: u32, h: u32) -> u32 needs { Gpu, feather.com.Call, std.Unsafe, std.sys.Stdio, feather.win.Api } fails { std.sys.IoError } {
+    if std.mem.size_of<Stream>() != 72 || std.mem.align_of<Stream>() != 8 || std.mem.size_of<Content>() != 40 || std.mem.size_of<Texture>() != 44 || std.mem.size_of<Input>() != 16 || std.mem.size_of<Output>() != 16 || std.mem.size_of<Mapped>() != 16 { return error("Blood ABI layout", -1)? }
+    let desc = Texture { w: 0, h: 0, mips: 0, array_size: 0, format: 0, samples: 0, quality: 0, usage: 0, bind: 0, cpu: 0, misc: 0 }
+    Gpu.get_desc(feather.com.slot(src, 10), src, mut desc)
+    if desc.format != 103 || desc.mips != 1 || desc.samples != 1 || subresource >= desc.array_size || w == 0 || h == 0 || w > desc.w || h > desc.h || w > 16384 || h > 16384 {
+        return error("unsupported source texture description", -1)?
+    }
+
+    let video_dev = feather.com.Out { value: 0 }
+    let hr = feather.com.query(dev, feather.com.guid(0x10ec4d5b, 0x975a, 0x4689, 0xb9e4d0aac30fe333), mut video_dev)
+    if hr < 0 { return error("ID3D11VideoDevice", hr)? }
+    defer feather.com.release(video_dev.value)
+    let video_ctx = feather.com.Out { value: 0 }
+    hr = feather.com.query(ctx, feather.com.guid(0x61f21c45, 0x3c0e, 0x4a74, 0x9cea67100d9ad5e4), mut video_ctx)
+    if hr < 0 { return error("ID3D11VideoContext", hr)? }
+    defer feather.com.release(video_ctx.value)
+    let e = feather.com.Out { value: 0 }
+    let content = Content { frame_format: 0, in_num: 30, in_den: 1, iw: w, ih: h, out_num: 30, out_den: 1, ow: w, oh: h, usage: 0 }
+    hr = Gpu.enumerator(feather.com.slot(video_dev.value, 10), video_dev.value, content, mut e)
+    if hr < 0 { return error("CreateVideoProcessorEnumerator", hr)? }
+    defer feather.com.release(e.value)
+    let vp = feather.com.Out { value: 0 }
+    hr = Gpu.processor(feather.com.slot(video_dev.value, 4), video_dev.value, e.value, 0, mut vp)
+    if hr < 0 { return error("CreateVideoProcessor", hr)? }
+    defer feather.com.release(vp.value)
+    let input = feather.com.Out { value: 0 }
+    hr = Gpu.input_view(feather.com.slot(video_dev.value, 8), video_dev.value, src, e.value, Input { fourcc: 0, dimension: 1, mip: 0, slice: subresource }, mut input)
+    if hr < 0 { return error("CreateVideoProcessorInputView", hr)? }
+    defer feather.com.release(input.value)
+
+    let rt = feather.com.Out { value: 0 }
+    let t = Texture { w, h, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 0, bind: 32, cpu: 0, misc: 0 }
+    hr = Gpu.texture(feather.com.slot(dev, 5), dev, t, 0, mut rt)
+    if hr < 0 { return error("CreateTexture2D(BGRA output)", hr)? }
+    defer feather.com.release(rt.value)
+    let out = feather.com.Out { value: 0 }
+    hr = Gpu.output_view(feather.com.slot(video_dev.value, 9), video_dev.value, rt.value, e.value, Output { dimension: 1, mip: 0, first_slice: 0, array_size: 0 }, mut out)
+    if hr < 0 { return error("CreateVideoProcessorOutputView", hr)? }
+    defer feather.com.release(out.value)
+    let staging = feather.com.Out { value: 0 }
+    let st = Texture { w, h, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 3, bind: 0, cpu: 0x20000, misc: 0 }
+    hr = Gpu.texture(feather.com.slot(dev, 5), dev, st, 0, mut staging)
+    if hr < 0 { return error("CreateTexture2D(staging readback)", hr)? }
+    defer feather.com.release(staging.value)
+    let q = feather.com.Out { value: 0 }
+    hr = Gpu.make_query(feather.com.slot(dev, 24), dev, Query { kind: 0, misc: 0 }, mut q)
+    if hr < 0 { return error("CreateQuery(D3D11_QUERY_EVENT)", hr)? }
+    defer feather.com.release(q.value)
+
+    // Diagnostic corpus is progressive SDR BT.709 limited-range NV12.
+    let vc = video_ctx.value
+    Gpu.set_source(feather.com.slot(vc, 30), vc, vp.value, 0, 1, Rect { left: 0, top: 0, right: w.to_i32(), bottom: h.to_i32() })
+    Gpu.stream_mode(feather.com.slot(vc, 37), vc, vp.value, 0, 0)
+    Gpu.stream_color(feather.com.slot(vc, 28), vc, vp.value, 0, feather.com.Word { value: 20 })
+    Gpu.output_color(feather.com.slot(vc, 15), vc, vp.value, feather.com.Word { value: 0 })
+    let packet = Stream { enabled: 1, output_index: 0, field: 0, past_count: 0, future_count: 0, past: 0, input: input.value, future: 0, right_past: 0, right_input: 0, right_future: 0 }
+    hr = Gpu.blt(feather.com.slot(vc, 53), vc, vp.value, out.value, 0, 1, packet)
+    if hr >= 0 { Gpu.copy(feather.com.slot(ctx, 47), ctx, staging.value, rt.value) }
+    // No early-return (including diagnostic IO) between submission and drain.
+    Gpu.end(feather.com.slot(ctx, 28), ctx, q.value)
+    Gpu.flush(feather.com.slot(ctx, 111), ctx)
+    let drain = wait_for_completion(dev, ctx, q.value)
+    if drain < 0 { return error("GPU device removed during query", drain)? }
+    if hr < 0 { return error("VideoProcessorBlt", hr)? }
+
+    let pixels = Mapped { data: 0, pitch: 0, depth_pitch: 0 }
+    hr = Gpu.map(feather.com.slot(ctx, 14), ctx, staging.value, 0, 1, 0, mut pixels)
+    if hr < 0 { return error("Map(readback)", hr)? }
+    defer Gpu.unmap(feather.com.slot(ctx, 15), ctx, staging.value, 0)
+    if pixels.pitch < w * 4 || pixels.data == 0 { return error("invalid mapped pixels", -1)? }
+    let first = pixel(pixels, w / 8, h / 8)
+    let nonuniform = false
+    for y in 1..8 {
+        for x in 1..8 {
+            if pixel(pixels, w * x.to_u32() / 8, h * y.to_u32() / 8) != first { nonuniform = true }
+        }
+    }
+    std.sys.Stdio.write_out("Video Processor readback: ${w}x${h}, pitch=${pixels.pitch}, nonuniform=${nonuniform}, D3D11_QUERY_EVENT complete\n")?
+    if !nonuniform { return 32 }
+    present_hidden(dev, ctx, rt.value, w, h)?
+}
+
+pub fn make_swap(dev: u64, hwnd: u64, w: u32, h: u32, mut swap: feather.com.Out) -> i32 needs { Gpu, feather.com.Call, std.Unsafe } {
+    if std.mem.size_of<SwapDesc>() != 48 { return -2147467259 }
+    let dxgi = feather.com.Out { value: 0 }
+    let hr = feather.com.query(dev, feather.com.guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), mut dxgi)
+    if hr < 0 { return hr }
+    defer feather.com.release(dxgi.value)
+    let adapter = feather.com.Out { value: 0 }
+    hr = feather.com.Call.out(feather.com.slot(dxgi.value, 7), dxgi.value, mut adapter)
+    if hr < 0 { return hr }
+    defer feather.com.release(adapter.value)
+    let factory = feather.com.Out { value: 0 }
+    hr = feather.com.Call.qi(feather.com.slot(adapter.value, 6), adapter.value, feather.com.guid(0x50c83a1c, 0xe072, 0x4c48, 0x87b03630fa36a6d0), mut factory)
+    if hr < 0 { return hr }
+    defer feather.com.release(factory.value)
+    let desc = SwapDesc { w, h, format: 87, stereo: 0, samples: 1, quality: 0, usage: 0x20, count: 2, scaling: 0, effect: 4, alpha: 3, flags: 0 }
+    hr = Gpu.create_swap(feather.com.slot(factory.value, 15), factory.value, dev, hwnd, desc, 0, 0, mut swap)
+    if hr < 0 { return hr }
+    hr = Gpu.association(feather.com.slot(factory.value, 8), factory.value, hwnd, 2)
+    if hr < 0 { feather.com.release(swap.value); swap.value = 0 }
+    hr
+}
+
+priv fn present_hidden(dev: u64, ctx: u64, output: u64, w: u32, h: u32) -> u32 needs { Gpu, feather.win.Api, feather.com.Call, std.Unsafe, std.sys.Stdio } fails { std.sys.IoError } {
+    let hwnd = feather.win.hidden_window()
+    if hwnd == 0 { return error("hidden presentation HWND", -1)? }
+    defer { let _ = feather.win.Api.destroy(hwnd) }
+    let swap = feather.com.Out { value: 0 }
+    let hr = make_swap(dev, hwnd, w, h, mut swap)
+    if hr < 0 { return error("create/associate DXGI flip swap chain", hr)? }
+    defer feather.com.release(swap.value)
+    let back = feather.com.Out { value: 0 }
+    hr = Gpu.get_buffer(feather.com.slot(swap.value, 9), swap.value, 0, feather.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), mut back)
+    if hr < 0 { return error("IDXGISwapChain.GetBuffer", hr)? }
+    defer feather.com.release(back.value)
+    let q = feather.com.Out { value: 0 }
+    hr = Gpu.make_query(feather.com.slot(dev, 24), dev, Query { kind: 0, misc: 0 }, mut q)
+    if hr < 0 { return error("CreateQuery(backbuffer copy)", hr)? }
+    defer feather.com.release(q.value)
+    Gpu.copy(feather.com.slot(ctx, 47), ctx, back.value, output)
+    Gpu.end(feather.com.slot(ctx, 28), ctx, q.value)
+    Gpu.flush(feather.com.slot(ctx, 111), ctx)
+    hr = wait_for_completion(dev, ctx, q.value)
+    if hr < 0 { return error("GPU device removed during backbuffer copy", hr)? }
+    // DXGI owns the submitted backbuffer until presentation is retired. This
+    // one-frame diagnostic does not reuse it and claims no scan-out timestamp.
+    hr = Gpu.present(feather.com.slot(swap.value, 8), swap.value, 1, 0)
+    if hr < 0 { return error("IDXGISwapChain.Present", hr)? }
+    std.sys.Stdio.write_out("DXGI hidden Present: HRESULT=${hr} buffer=${w}x${h}; not visible output or scan-out evidence\n")?
+    0
+}
+
+priv fn pixel(m: Mapped, x: u32, y: u32) -> u32 needs { std.Unsafe } {
+    let addr = m.data + y.to_u64() * m.pitch.to_u64() + x.to_u64() * 4
+    std.ffi.Ptr.from_raw<u32>(addr).read() & 0x00ffffff
+}
+
+pub fn wait_for_completion(dev: u64, ctx: u64, q: u64) -> i32 needs { Gpu, std.Unsafe } {
+    let get = feather.com.slot(ctx, 29)
+    let removed = feather.com.slot(dev, 39)
+    let delay = 1u32
+    loop {
+        let complete = feather.com.Word { value: 0 }
+        let hr = Gpu.data(get, ctx, q, mut complete, 4, 1)
+        if hr == 0 && complete.value != 0 { return 0 }
+        let reason = Gpu.removed(removed, dev)
+        if reason < 0 { return reason }
+        // Diagnostic only. A hung-but-not-removed device does not authorize release.
+        Gpu.sleep(delay)
+        if delay < 64 { delay *= 2 }
+    }
+    -1
+}

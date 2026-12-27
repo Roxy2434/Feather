@@ -1,0 +1,64 @@
+namespace feather.com
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d0: u8, d1: u8, d2: u8, d3: u8, d4: u8, d5: u8, d6: u8, d7: u8 }
+
+pub fn guid(a: u32, b: u16, c: u16, d: u64) -> Guid {
+    Guid { a, b, c, d0: (d >> 56).to_u8(), d1: ((d >> 48) & 255).to_u8(), d2: ((d >> 40) & 255).to_u8(), d3: ((d >> 32) & 255).to_u8(), d4: ((d >> 24) & 255).to_u8(), d5: ((d >> 16) & 255).to_u8(), d6: ((d >> 8) & 255).to_u8(), d7: (d & 255).to_u8() }
+}
+
+@repr(C) @derive(Copy)
+pub struct Out { value: u64 }
+@repr(C) @derive(Copy)
+pub struct Word { value: u32 }
+@repr(C) @derive(Copy)
+pub struct Time { value: i64 }
+
+// Typed imports are selected by the SDK method signature. The first argument of
+// each @indirect function is the function address, not its COM 'this' pointer.
+pub extern service Call {
+    @indirect fn drop_ref(f: u64, obj: u64) -> u32
+    @indirect fn qi(f: u64, obj: u64, iid: Guid, mut result: Out) -> i32
+    @indirect fn set_unknown(f: u64, obj: u64, key: Guid, value: u64) -> i32
+    @indirect fn set_word(f: u64, obj: u64, key: Guid, value: u32) -> i32
+    @indirect fn set_guid(f: u64, obj: u64, key: Guid, value: Guid) -> i32
+    @indirect fn get_word(f: u64, obj: u64, key: Guid, mut result: Word) -> i32
+    @indirect fn get_wide(f: u64, obj: u64, key: Guid, mut result: Out) -> i32
+    @indirect fn reset_device(f: u64, obj: u64, device: u64, token: u32) -> i32
+    @indirect fn set_bool(f: u64, obj: u64, enabled: i32) -> i32
+    @indirect fn select_stream(f: u64, obj: u64, index: u32, enabled: i32) -> i32
+    @indirect fn set_media_type(f: u64, obj: u64, index: u32, reserved: u64, ty: u64) -> i32
+    @indirect fn read_async(f: u64, obj: u64, index: u32, control: u32, actual: u64, flags: u64, pts: u64, sample: u64) -> i32
+    @indirect fn flush_reader(f: u64, obj: u64, stream: u32) -> i32
+    @indirect fn read_sample(f: u64, obj: u64, index: u32, control: u32, mut actual: Word, mut flags: Word, mut pts: Time, mut sample: Out) -> i32
+    @indirect fn get_guid(f: u64, obj: u64, key: Guid, mut result: Guid) -> i32
+    @indirect fn native_type(f: u64, obj: u64, stream: u32, index: u32, mut result: Out) -> i32
+    @indirect fn indexed_out(f: u64, obj: u64, index: u32, mut result: Out) -> i32
+    @indirect fn subresource(f: u64, obj: u64, mut result: Word) -> i32
+    @indirect fn out(f: u64, obj: u64, mut result: Out) -> i32
+    @indirect fn transform(f: u64, obj: u64, stream: u32, index: u32, mut category: Guid, mut result: Out) -> i32
+}
+
+pub fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+pub fn release(obj: u64) needs { std.Unsafe, Call } {
+    if obj != 0 { let _ = Call.drop_ref(slot(obj, 2), obj) }
+}
+
+pub fn query(obj: u64, iid: Guid, mut out: Out) -> i32 needs { std.Unsafe, Call } {
+    Call.qi(slot(obj, 0), obj, iid, mut out)
+}
+
+test "Win64 COM binding layout" {
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.align_of<Guid>() == 4
+    assert std.mem.size_of<Out>() == 8
+    assert std.mem.align_of<Out>() == 8
+    assert std.mem.size_of<Word>() == 4
+    assert std.mem.size_of<Time>() == 8
+    let g = guid(0xec822da2, 0xe1e9, 0x4b29, 0xa0d8563c719f5269)
+    assert g.d0 == 0xa0 && g.d2 == 0x56 && g.d7 == 0x69
+}
