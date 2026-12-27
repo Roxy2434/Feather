@@ -1,13 +1,24 @@
 # Feather 0.1.1-dev — Windows x64
 
+## Kết quả mới nhất — Đợt 001: Audit và Atlas
+
+**Kết luận: Atlas đạt mục tiêu giảm tài nguyên trên clip thử, nhưng FAIL tiêu chí giữ nguyên ảnh. Không đưa Atlas vào đường phát mặc định.** Đây là thí nghiệm sau 0.1.1-dev, không phải nội dung của bản ZIP phát hành cũ.
+
+| Đo A/B clip Sparse 4K60 | Phát nguyên bản | Atlas |
+|---|---:|---:|
+| RAM riêng P50 | 69,98 MB | 47,45 MB |
+| Private commit P50 | 274,12 MB | 136,30 MB |
+| GPU dedicated P50 | 225,23 MB | 116,22 MB |
+
+- **Chất lượng:** Atlas giữ đúng timestamp ở **372/372 khung**, nhưng **372/372 khung có SHA-256 BGRA khác bản gốc**. Hồi quy sau sửa lõi: đường phát nguyên bản khớp ảnh và timestamp **756/756 khung** với renderer cũ. Clip Pan không dùng Atlas vì vùng thay đổi phủ cả khung.
+- **Bottleneck:** RAM riêng tăng từ **13,05 MB lên 119,95 MB** khi nhận frame decode 4K60 đầu tiên ở cấu hình low latency, trước khi tạo renderer. Đây là phép đo cô lập riêng, không phải hàng A/B Sparse ở trên.
+- **Giới hạn:** Chưa đạt 10 MB. Chỉ đo preview ẩn trên Windows 11; chưa xác nhận desktop wallpaper, native 4K scan-out, hay số frame rớt trên màn hình.
+
+[Báo cáo đầy đủ](https://raw.githubusercontent.com/Roxy2434/Feather/b88f5a006bf2da4432bef35081c42c2831fb4584/ATLAS-AUDIT.md) · [Dữ liệu benchmark JSON](https://raw.githubusercontent.com/Roxy2434/Feather/b88f5a006bf2da4432bef35081c42c2831fb4584/temp/001-atlas-audit/bench.json) · [Đợt làm việc và ZIP lab](https://github.com/Roxy2434/Feather/tree/temp/temp/001-atlas-audit)
+
 **Bản development preview, chưa phải wallpaper.** Runtime Feather viết bằng Blood; dùng Windows Media Foundation, D3D11 và DXGI. ZIP mang `VCRUNTIME140.dll` app-local từ VC143 Redistributable; không chứa Python, FFmpeg hay browser runtime. Windows 11 x64 cần Media Foundation và driver hỗ trợ D3D11 Video Processor/fence.
 
 [Tải bản preview Windows x64](https://github.com/Roxy2434/Feather/releases/tag/v0.1.1-dev) · [Báo cáo chi tiết](OPTIMIZATION-REPORT.md)
-
-## Đợt làm việc
-
-- [001 — Audit lõi và thử nghiệm Atlas](https://github.com/Roxy2434/Feather/tree/temp/temp/001-atlas-audit): báo cáo, dữ liệu đo và ZIP lab. Giữ nguyên đường phát mặc định; Atlas chỉ để thử nghiệm.
-- [Danh sách các đợt trên nhánh `temp`](https://github.com/Roxy2434/Feather/tree/temp/temp#readme)
 
 ## Kết quả đo: 0.1.0 → 0.1.1
 
