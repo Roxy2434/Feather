@@ -17,3 +17,5 @@ Build the optional mpv worker from `mpv/worker/Cargo.toml` using `cargo build --
 ## Verification
 
 The Blood build records report 28 app, 12 video and 2 thumbnail tests passed. Runtime checks covered local MP4, MKV and WebM video, Wallpaper Engine video with audio, Web settings and pause/resume, a confirmed Application launch, PNG and JPEG backgrounds, thumbnails, and a Scene with live settings and pause/resume. These are selected checks. Full Wallpaper Engine compatibility remains unverified.
+
+The integrated Rust worker presented all 139 local Scene projects across the batch and targeted rerun. The three presets opened. See [Scene verification](verification/scene.md).
