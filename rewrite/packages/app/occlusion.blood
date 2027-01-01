@@ -1,0 +1,65 @@
+namespace feather.occlusion
+
+@repr(C)
+pub struct MonitorInfo { size: u32, output: feather.win.Rect, work: feather.win.Rect, flags: u32 }
+
+pub extern service Api {
+    fn primary(point: u64, flags: u32) -> u64 = "MonitorFromPoint"
+    fn window_monitor(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn zoomed(hwnd: u64) -> i32 = "IsZoomed"
+    fn monitor(handle: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn frame(hwnd: u64, attr: u32, mut rect: feather.win.Rect, bytes: u32) -> i32 = "DwmGetWindowAttribute"
+}
+
+pub fn empty() -> feather.win.Rect { feather.win.Rect { left: 0, top: 0, right: 0, bottom: 0 } }
+
+priv fn valid(r: feather.win.Rect) -> bool { r.left < r.right && r.top < r.bottom }
+
+pub struct ActiveWindow { reason: u32, primary: bool }
+
+pub fn window_kind(output: feather.win.Rect, frame: feather.win.Rect, maximized: bool) -> u32 {
+    if valid(output) && valid(frame) && frame.left <= output.left && frame.top <= output.top &&
+        frame.right >= output.right && frame.bottom >= output.bottom { return 9 }
+    if maximized { 8 } else { 7 }
+}
+
+pub fn active_window(primary: u64) -> ActiveWindow needs { Api, feather.demand.Api, feather.win.Api } {
+    let none = ActiveWindow { reason: 0, primary: false }
+    let hwnd = feather.demand.Api.foreground()
+    if hwnd == 0 || hwnd == feather.demand.Api.desktop() || hwnd == feather.demand.Api.shell() || !app_window(hwnd) {
+        return none
+    }
+    let monitor = Api.window_monitor(hwnd,0)
+    let info = MonitorInfo { size: 40, output: empty(), work: empty(), flags: 0 }
+    if monitor == 0 || Api.monitor(monitor,mut info) == 0 { return none }
+    let rect = empty()
+    if Api.frame(hwnd,9,mut rect,16) < 0 { return none }
+    let main = if primary == 0 { Api.primary(0,1) } else { primary }
+    ActiveWindow { reason: window_kind(info.output,rect,Api.zoomed(hwnd) != 0), primary: main == monitor }
+}
+
+priv fn class_is(name: [u16;32], count: i32, target: str) -> bool {
+    if count != target.len().to_i32() { return false }
+    for i in 0..target.len() { if name[i] != target.byte(i).to_u16() { return false } }
+    true
+}
+
+priv fn app_window(hwnd: u64) -> bool needs { feather.demand.Api, feather.win.Api } {
+    if feather.demand.Api.visible(hwnd) == 0 || feather.win.Api.iconic(hwnd) != 0 { return false }
+    let name = [0u16;32]
+    let count = feather.demand.Api.window_class(hwnd,mut name,32)
+    if count == 0 || class_is(name,count,"WorkerW") || class_is(name,count,"Progman") ||
+       class_is(name,count,"Shell_TrayWnd") || class_is(name,count,"Shell_SecondaryTrayWnd") { return false }
+    let cloak = feather.win.Word { value: 0 }
+    feather.demand.Api.cloaked(hwnd,14,mut cloak,4) >= 0 && cloak.value == 0
+}
+
+test "Window policy distinguishes physical output coverage from maximized and focused windows" {
+    let output = feather.win.Rect { left: -1920, top: 0, right: 0, bottom: 1080 }
+    let work = feather.win.Rect { left: -1920, top: 0, right: 0, bottom: 1032 }
+    assert std.mem.size_of<MonitorInfo>() == 40
+    assert window_kind(output,output,false) == 9
+    assert window_kind(output,output,true) == 9
+    assert window_kind(output,work,true) == 8
+    assert window_kind(output,work,false) == 7
+}

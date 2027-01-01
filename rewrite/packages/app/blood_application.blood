@@ -1,0 +1,102 @@
+namespace feather.blood_application
+
+pub extern service Native {
+    fn binary(path: u64, mut kind: feather.win.Word) -> i32 = "GetBinaryTypeW"
+    fn owner(hwnd: u64, mut pid: feather.win.Word) -> u32 = "GetWindowThreadProcessId"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn window(hwnd: u64, direction: u32) -> u64 = "GetWindow"
+    fn peek(mut msg: feather.win.Msg, hwnd: u64, min: u32, max: u32, flags: u32) -> i32 = "PeekMessageW"
+    fn show_async(hwnd: u64, mode: i32) -> i32 = "ShowWindowAsync"
+}
+
+pub fn valid(path: str) -> bool needs { feather.win.Api, Native } {
+    let name = feather.win.wide(path.replace("/","\\"))
+    defer { let _ = feather.win.Api.free(name) }
+    let kind = feather.win.Word { value: 0 }
+    name != 0 && Native.binary(name,mut kind) != 0 && (kind.value == 0 || kind.value == 6)
+}
+
+priv fn launch(path: str, job: u64) -> feather.process.Child needs { feather.win.Api, feather.process.Api } {
+    let dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => { return feather.process.empty() } }
+    let executable = path.replace("/","\\")
+    let name = feather.win.wide(executable)
+    let args = feather.win.wide(feather.process.quote(executable))
+    let cwd = feather.win.wide(dir.replace("/","\\"))
+    defer { let _ = feather.win.Api.free(name); let _ = feather.win.Api.free(args); let _ = feather.win.Api.free(cwd) }
+    let startup = feather.process.Startup { size: 104, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, width: 0, height: 0, chars_x: 0, chars_y: 0, fill: 0, flags: 1, show: 4, reserved_size: 0, reserved_bytes: 0, stdin: 0, stdout: 0, stderr: 0 }
+    let info = feather.process.Info { process: 0, thread: 0, pid: 0, tid: 0 }
+    if name == 0 || args == 0 || cwd == 0 || feather.process.Api.create(name,args,0,0,0,0x08000004,0,cwd,startup,mut info) == 0 { return feather.process.empty() }
+    defer { let _ = feather.win.Api.close(info.thread) }
+    if feather.process.Api.assign(job,info.process) == 0 || feather.process.Api.resume(info.thread) == 0xffffffff {
+        let _ = feather.process.Api.terminate(info.process,96); let _ = feather.win.Api.close(info.process)
+        return feather.process.empty()
+    }
+    feather.process.Child { handle: info.process, pid: info.pid }
+}
+
+priv fn find(pid: u32) -> u64 needs { Native, feather.blood_web.Native } {
+    let hwnd = feather.blood_web.Native.child(0,0,0,0)
+    let owner = feather.win.Word { value: 0 }
+    while hwnd != 0 {
+        if Native.visible(hwnd) != 0 && Native.window(hwnd,4) == 0 && Native.owner(hwnd,mut owner) != 0 && owner.value == pid { return hwnd }
+        hwnd = feather.blood_web.Native.child(0,hwnd,0,0)
+    }
+    0
+}
+
+pub fn run(path: str, base: str) -> u32 needs { std.Unsafe, Native, feather.blood_web.Native, feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    if !valid(path) { return 96 }
+    let handles = [feather.blood_web.open(base,".status",0),feather.blood_web.open(base,".stop",2),feather.blood_web.open(base,".pause",2),feather.blood_web.open(base,".ready",2),feather.blood_web.open(base,".paused",2)]
+    defer { for i in 0..5u64 { if handles[i] != 0 { let _ = feather.win.Api.close(handles[i]) } } }
+    for i in 0..5u64 { if handles[i] == 0 { return 81 } }
+    let view = feather.process.Api.map(handles[0],2,0,0,4096)
+    if view == 0 { return 81 }
+    defer { let _ = feather.process.Api.unmap(view) }
+    let host = feather.win.create_window(false)
+    if host == 0 { return 92 }
+    defer { let _ = feather.win.Api.destroy(host) }
+    if !feather.blood_web.attach(host,view) { return 92 }
+    feather.win.put(view,17,7)
+    let job = feather.process.make_job()
+    if job == 0 { return 96 }
+    defer { let _ = feather.win.Api.close(job) }
+    let child = launch(path,job)
+    if child.handle == 0 { return 96 }
+    defer { let _ = feather.win.Api.close(child.handle) }
+    let window = 0u64
+    let deadline = feather.win.Api.tick()+7000
+    while window == 0 {
+        if feather.ipc.Api.wait(handles[1],40) == 0 { return 0 }
+        if feather.ipc.Api.wait(child.handle,0) == 0 || feather.win.Api.tick() >= deadline { return 96 }
+        feather.win.put(view,28,feather.win.Api.tick())
+        window = find(child.pid)
+    }
+    let _ = Native.show_async(window,0)
+    let _ = feather.blood_web.Native.style(window,-16,0x46000000)
+    let _ = feather.blood_web.Native.set_parent(window,host)
+    if feather.blood_web.Native.parent(window) != host { return 76 }
+    let w = feather.win.get(view,5).to_i32(); let h = feather.win.get(view,6).to_i32()
+    if feather.blood_web.Native.place(window,0,0,0,w,h,0x70) == 0 { return 76 }
+    feather.win.put(view,69,child.pid.to_u64()); feather.win.put(view,70,window)
+    let _ = feather.ipc.Api.signal(handles[3])
+    let paused = false
+    let msg = feather.win.msg()
+    while feather.ipc.Api.wait(handles[1],40) != 0 {
+        feather.win.put(view,28,feather.win.Api.tick())
+        if feather.ipc.Api.wait(child.handle,0) == 0 || feather.blood_web.Native.parent(window) != host { return 76 }
+        let hold = feather.ipc.Api.wait(handles[2],0) == 0
+        if hold != paused {
+            let _ = Native.show_async(window,if hold { 0 } else { 4 })
+            if hold { let _ = feather.ipc.Api.signal(handles[4]) } else { let _ = feather.process.Api.reset(handles[4]) }
+            paused = hold
+        }
+        for _ in 0..64 {
+            if Native.peek(mut msg,0,0,0,1) == 0 { break }
+            if msg.message == 0x12 || msg.message == 0x8001 { return 0 }
+            let _ = feather.win.Api.translate(msg); let _ = feather.win.Api.dispatch(msg)
+        }
+    }
+    let _ = feather.win.Api.post(window,0x10,0,0)
+    let _ = feather.ipc.Api.wait(child.handle,600)
+    0
+}

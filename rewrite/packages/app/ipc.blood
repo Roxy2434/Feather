@@ -1,0 +1,209 @@
+namespace feather.ipc
+
+@repr(C) @derive(Copy)
+pub struct Overlap { internal: u64, high: u64, offset: u64, event: u64 }
+@repr(C) @derive(Copy)
+pub struct Security { size: u32, descriptor: u64, inherit: i32 }
+pub fn server_instances() -> u32 { 8 }
+pub fn packet_capacity() -> u32 { 1048576 }
+
+pub extern service Api {
+    fn pipe(name: u64, mode: u32, flags: u32, instances: u32, out_size: u32, in_size: u32, timeout: u32, security: Security) -> u64 = "CreateNamedPipeW"
+    fn connect(pipe: u64, mut ov: Overlap) -> i32 = "ConnectNamedPipe"
+    fn disconnect(pipe: u64) -> i32 = "DisconnectNamedPipe"
+    fn read(pipe: u64, bytes: u64, count: u32, mut got: feather.win.Word, mut ov: Overlap) -> i32 = "ReadFile"
+    fn write(pipe: u64, bytes: u64, count: u32, mut got: feather.win.Word, mut ov: Overlap) -> i32 = "WriteFile"
+    fn result(pipe: u64, mut ov: Overlap, mut got: feather.win.Word, wait: i32) -> i32 = "GetOverlappedResult"
+    fn cancel(pipe: u64, mut ov: Overlap) -> i32 = "CancelIoEx"
+    fn event(security: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn signal(event: u64) -> i32 = "SetEvent"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn wait_many(n: u32, @ptr handles: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    fn wait_pipe(name: u64, ms: u32) -> i32 = "WaitNamedPipeW"
+    fn sleep(ms: u32) = "Sleep"
+    fn thread(attrs: u64, stack: u64, start: std.ffi.CFn<fn(u64)->u32>, data: u64, flags: u32, tid: u64) -> u64 = "CreateThread"
+    fn security(text: u64, rev: u32, mut out: feather.win.Out, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn username(out: u64, mut size: feather.win.Word) -> i32 = "GetUserNameW"
+    @c_symbol("fn_pipe_server") fn server_ptr() -> std.ffi.CFn<fn(u64)->u32>;
+    @c_symbol("fn_ui_request") fn request_ptr() -> std.ffi.CFn<fn(u64)->u32>;
+}
+
+pub fn endpoint() -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let p = feather.win.Api.alloc(0x40,1024)
+    if p == 0 { return "" }
+    defer { let _ = feather.win.Api.free(p) }
+    let n = feather.win.Word { value: 512 }
+    if Api.username(p,mut n) == 0 { return "" }
+    "\\\\.\\pipe\\FeatherBlood.M2.v1.${feather.win.text(p)}"
+}
+
+priv fn await_io(pipe: u64, mut ov: Overlap, mut got: feather.win.Word, stop: u64, ms: u32) -> bool needs { Api } {
+    let handles = [ov.event,stop]
+    let rc = if stop == 0 { Api.wait(ov.event,ms) } else { Api.wait_many(2,handles,0,ms) }
+    if rc != 0 { let _ = Api.cancel(pipe,mut ov); let _ = Api.result(pipe,mut ov,mut got,1); return false }
+    Api.result(pipe,mut ov,mut got,0) != 0
+}
+
+pub fn transfer(pipe: u64, ptr: u64, size: u32, writing: bool, stop: u64) -> bool needs { Api, feather.win.Api } {
+    transfer_with_timeout(pipe,ptr,size,writing,stop,2000)
+}
+
+priv fn transfer_with_timeout(pipe: u64, ptr: u64, size: u32, writing: bool, stop: u64, timeout_ms: u32) -> bool needs { Api, feather.win.Api } {
+    let event = Api.event(0,1,0,0)
+    if event == 0 { return false }
+    defer { let _ = feather.win.Api.close(event) }
+    let at = 0u32
+    let began = feather.win.Api.tick()
+    while at < size {
+        let elapsed = feather.win.Api.tick()-began
+        if elapsed >= timeout_ms.to_u64() { return false }
+        let ov = Overlap { internal: 0, high: 0, offset: 0, event }
+        let got = feather.win.Word { value: 0 }
+        let ok = if writing { Api.write(pipe,ptr+at.to_u64(),size-at,mut got,mut ov) } else { Api.read(pipe,ptr+at.to_u64(),size-at,mut got,mut ov) }
+        if ok == 0 {
+            if feather.win.Api.error() != 997 || !await_io(pipe,mut ov,mut got,stop,timeout_ms-elapsed.to_u32()) { return false }
+        }
+        if got.value == 0 { return false }
+        at += got.value
+    }
+    true
+}
+
+pub fn read_packet(pipe: u64, stop: u64) -> u64 needs { std.Unsafe, Api, feather.win.Api } {
+    read_packet_with_timeout(pipe,stop,2000)
+}
+
+priv fn read_packet_with_timeout(pipe: u64, stop: u64, reply_header_timeout_ms: u32) -> u64 needs { std.Unsafe, Api, feather.win.Api } {
+    let header = feather.win.Api.alloc(0x40,8)
+    if header == 0 { return 0 }
+    defer { let _ = feather.win.Api.free(header) }
+    if !transfer_with_timeout(pipe,header,4,false,stop,reply_header_timeout_ms) { return 0 }
+    let n = std.ffi.Ptr.from_raw<u32>(header).read()
+    if n == 0 || n > packet_capacity() { return 0 }
+    let data = feather.win.Api.alloc(0x40,n.to_u64()+1)
+    if data == 0 { return 0 }
+    if !transfer(pipe,data,n,false,stop) { let _ = feather.win.Api.free(data); return 0 }
+    // Embedded NUL cannot truncate a JSON envelope into a different valid command.
+    for i in 0..n.to_u64() {
+        if std.ffi.Ptr.from_raw<u8>(data).read_at(i) == 0 { let _ = feather.win.Api.free(data); return 0 }
+    }
+    data
+}
+
+pub fn write_packet(pipe: u64, text: str, stop: u64) -> bool needs { std.Unsafe, Api, feather.win.Api } {
+    if text.is_empty() || text.len() > packet_capacity().to_u64() { return false }
+    let data = feather.win.blob(text)
+    let head = feather.win.Api.alloc(0x40,8)
+    if data == 0 || head == 0 { let _ = feather.win.Api.free(data); let _ = feather.win.Api.free(head); return false }
+    defer { let _ = feather.win.Api.free(data); let _ = feather.win.Api.free(head) }
+    std.ffi.MutPtr.from_raw<u32>(head).write(text.len().to_u32())
+    transfer(pipe,head,4,true,stop) && transfer(pipe,data,text.len().to_u32(),true,stop)
+}
+
+pub fn request(json: str) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    request_with_stop(json,0)
+}
+
+priv fn transport_error(json: str, error: str) -> str {
+    let id = try {
+        let request = feather.controller.decode(json)?
+        request.id.clone()
+    } catch { std.json.Bad { .. } => "" }
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":false,\"error\":${std.json.encode(error)}}"
+}
+
+pub fn request_with_stop(json: str, stop: u64) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let name = feather.win.wide(endpoint())
+    defer { let _ = feather.win.Api.free(name) }
+    let pipe = 0xffffffffffffffffu64
+    let began = feather.win.Api.tick()
+    loop {
+        if stop != 0 && Api.wait(stop,0) == 0 { return transport_error(json,"cancelled") }
+        let _ = Api.wait_pipe(name,200)
+        pipe = feather.win.Api.create_file(name,0xc0000000,0,0,3,0x40000000,0)
+        if pipe != 0xffffffffffffffff { break }
+        let error = feather.win.Api.error()
+        if (error != 2 && error != 231 && error != 121) || feather.win.Api.tick()-began >= 1500 { return transport_error(json,"controller-unavailable") }
+        Api.sleep(10)
+    }
+    defer { let _ = feather.win.Api.close(pipe) }
+    if !write_packet(pipe,json,stop) { return transport_error(json,"ipc-write") }
+    // Stop/quit may cancel validation (2 s) then retire a worker (4+2 s).
+    // Give the response a margin without widening ingress/body deadlines.
+    // The caller's cancellation event still interrupts an active reply wait.
+    let data = read_packet_with_timeout(pipe,stop,10000)
+    if data == 0 { return transport_error(json,"ipc-read") }
+    defer { let _ = feather.win.Api.free(data) }
+    feather.win.blob_text(data)
+}
+
+test "Transport failure preserves the request id for UI correlation" {
+    let result = transport_error("{\"v\":1,\"id\":\"req-17\",\"cmd\":\"stop\"}","ipc-read")
+    assert result.contains("\"id\":\"req-17\"")
+    assert result.contains("\"ok\":false")
+}
+
+// The server only transports bounded packets. The controller message loop owns state.
+// ctx: controller HWND, stop event, thread. request box: UTF8 request, UTF8 response, completion event.
+@c_fn("fn_pipe_server")
+pub fn server(ctx: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, feather.win.Api } {
+        let stop = feather.win.get(ctx,1)
+        let name = feather.win.wide(endpoint())
+        defer { let _ = feather.win.Api.free(name) }
+        let sddl = feather.win.wide("D:P(A;;GA;;;OW)")
+        defer { let _ = feather.win.Api.free(sddl) }
+        let sd = feather.win.Out { value: 0 }
+        if Api.security(sddl,1,mut sd,0) == 0 { return 41 }
+        defer { let _ = feather.win.Api.free(sd.value) }
+        let security = Security { size: 24, descriptor: sd.value, inherit: 0 }
+        while Api.wait(stop,0) != 0 {
+            let pipe = Api.pipe(name,0x40000003,8,server_instances(),65536,65536,2000,security)
+            if pipe == 0xffffffffffffffff { return 42 }
+            defer { let _ = feather.win.Api.close(pipe) }
+            let event = Api.event(0,1,0,0)
+            defer { let _ = feather.win.Api.close(event) }
+            let ov = Overlap { internal: 0, high: 0, offset: 0, event }
+            let connected = Api.connect(pipe,mut ov)
+            if connected == 0 {
+                let error = feather.win.Api.error()
+                if error == 997 {
+                    let got = feather.win.Word { value: 0 }
+                    if !await_io(pipe,mut ov,mut got,stop,0xffffffff) { continue }
+                } else if error != 535 { continue }
+            }
+            defer { let _ = Api.disconnect(pipe) }
+            let data = read_packet(pipe,stop)
+            if data == 0 { continue }
+            let box = feather.win.Api.alloc(0x40,32)
+            let done = Api.event(0,1,0,0)
+            if box == 0 || done == 0 { let _ = feather.win.Api.free(data); let _ = feather.win.Api.free(box); let _ = feather.win.Api.close(done); continue }
+            feather.win.put(box,0,data); feather.win.put(box,2,done)
+            defer { let _ = feather.win.Api.free(data); let _ = feather.win.Api.free(box); let _ = feather.win.Api.close(done) }
+            if feather.win.Api.post(feather.win.get(ctx,0),0x8010,box,0) == 0 { return 43 }
+            let _ = Api.wait(done,0xffffffff)
+            let response = feather.win.get(box,1)
+            if response != 0 {
+                if write_packet(pipe,feather.win.blob_text(response),stop) {
+                    // Keep the pipe alive until the client closes after reading the reply.
+                    // DisconnectNamedPipe would otherwise discard unread buffered bytes.
+                    // This read has the same bounded timeout; no FlushFileBuffers hang.
+                    let _ = transfer(pipe,data,1,false,stop)
+                }
+            }
+            let _ = feather.win.Api.free(response)
+        }
+        0
+    } }
+}
+
+@c_fn("fn_ui_request")
+pub fn ui_request(box: u64) -> u32 {
+    provide { std.Unsafe } { provide { Api, feather.win.Api } {
+        let reply = request_with_stop(feather.win.blob_text(feather.win.get(box,1)),feather.win.get(box,2))
+        let _ = feather.win.Api.free(feather.win.get(box,1))
+        feather.win.put(box,1,feather.win.blob(reply))
+        let _ = feather.win.Api.post(feather.win.get(box,0),0x8011,box,0)
+        0
+    } }
+}

@@ -1,0 +1,214 @@
+namespace feather.demand
+
+@repr(C)
+pub struct Guid { first: u32, second: u16, third: u16, tail: u64 }
+
+@repr(C) @derive(Copy)
+pub struct PowerStatus { ac: u8, battery_flags: u8, percent: u8, saver: u8, remaining: u32, full: u32 }
+
+pub extern service Api {
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn shell() -> u64 = "GetShellWindow"
+    fn desktop() -> u64 = "GetDesktopWindow"
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn window_class(hwnd: u64, @ptr mut name: [u16], count: i32) -> i32 = "GetClassNameW"
+    fn cloaked(hwnd: u64, attr: u32, mut value: feather.win.Word, bytes: u32) -> i32 = "DwmGetWindowAttribute"
+    fn power(hwnd: u64, mut guid: Guid, flags: u32) -> u64 = "RegisterPowerSettingNotification"
+    fn unpower(handle: u64) -> i32 = "UnregisterPowerSettingNotification"
+    fn system_power(mut value: PowerStatus) -> i32 = "GetSystemPowerStatus"
+    fn session(hwnd: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    fn unsession(hwnd: u64) -> i32 = "WTSUnRegisterSessionNotification"
+    fn memory(kind: u32) -> u64 = "CreateMemoryResourceNotification"
+    fn hook(first: u32, last: u32, module: u64, callback: u64, process: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook"
+    fn unhook(hook: u64) -> i32 = "UnhookWinEvent"
+    fn current_thread() -> u32 = "GetCurrentThreadId"
+    fn post_thread(thread: u32, msg: u32, wp: u64, lp: i64) -> i32 = "PostThreadMessageW"
+    @c_symbol("fn_demand_event") fn callback() -> std.ffi.CFn<fn(u64,u32,u64,i32,i32,u32,u32)>;
+}
+
+pub const CHANGE_MESSAGE: u32 = 0x8026
+pub const BURST_TIMER: u64 = 2
+pub const POWER_SOURCE_EVENT: u64 = 0x8014
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PowerPlayback { displaySleep: str = "stop", onBattery: str = "run" }
+
+pub fn default_power_playback() -> PowerPlayback { PowerPlayback { displaySleep: "stop", onBattery: "run" } }
+
+pub fn valid_power_playback(rules: PowerPlayback) -> bool {
+    valid_power_action(rules.displaySleep) && valid_power_action(rules.onBattery)
+}
+
+priv fn valid_power_action(mode: str) -> bool { mode == "run" || mode == "pause" || mode == "stop" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WindowPlayback { focused: str = "run", maximized: str = "pause", fullscreen: str = "pause" }
+
+pub fn default_window_playback() -> WindowPlayback { WindowPlayback { focused: "run", maximized: "pause", fullscreen: "pause" } }
+
+priv fn valid_window_action(mode: str, can_stop: bool) -> bool {
+    mode == "run" || mode == "mute" || mode == "pause" || mode == "pauseall" || (can_stop && mode == "stop")
+}
+
+pub fn valid_window_playback(rules: WindowPlayback) -> bool {
+    valid_window_action(rules.focused,false) && valid_window_action(rules.maximized,true) &&
+        valid_window_action(rules.fullscreen,true)
+}
+
+pub struct PowerDecision { reason: u32, release_worker: bool }
+
+priv fn window_action(rules: WindowPlayback, window: feather.occlusion.ActiveWindow) -> str {
+    if window.reason == 9 { rules.fullscreen.clone() } else if window.reason == 8 { rules.maximized.clone() }
+        else if window.reason == 7 { rules.focused.clone() } else { "run" }
+}
+
+pub fn window_decision(rules: WindowPlayback, window: feather.occlusion.ActiveWindow) -> PowerDecision {
+    let action = window_action(rules,window)
+    let release_worker = action == "stop"
+    let blocked = release_worker || action == "pauseall" || (action == "pause" && window.primary)
+    PowerDecision { reason: if blocked { window.reason } else { 0 }, release_worker }
+}
+
+pub fn power_decision(rules: PowerPlayback, display_off: bool, on_battery: bool,
+                      suspended: bool, locked: bool) -> PowerDecision {
+    if display_off && rules.displaySleep == "stop" { return PowerDecision { reason: 3, release_worker: true } }
+    if on_battery && rules.onBattery == "stop" { return PowerDecision { reason: 5, release_worker: true } }
+    let reason = if suspended { 4u32 } else if locked { 2u32 }
+        else if display_off && rules.displaySleep == "pause" { 3u32 }
+        else if on_battery && rules.onBattery == "pause" { 5u32 } else { 0u32 }
+    PowerDecision { reason, release_worker: false }
+}
+
+pub struct Policy { enabled: bool, testing: bool, window_events: bool, burst_pending: bool, locked: bool, display_off: bool, suspended: bool, on_battery: bool, pressure: u64, override_reason: u32, reason: u32, release_worker: bool, active_window: feather.occlusion.ActiveWindow, since: u64, sampled: u64, scans: u64, user_pause: bool, pause_trimmed: bool, parked: bool, checkpoint: u64 }
+
+pub fn muted(p: Policy, rules: WindowPlayback) -> bool {
+    p.enabled && window_action(rules,p.active_window) == "mute"
+}
+
+pub fn init(enabled: bool, testing: bool) -> Policy {
+    Policy { enabled, testing, window_events: false, burst_pending: false, locked: false, display_off: false, suspended: false, on_battery: false, pressure: 0, override_reason: 0, reason: 0, release_worker: false, active_window: feather.occlusion.ActiveWindow { reason: 0, primary: false }, since: 0, sampled: 0, scans: 0, user_pause: false, pause_trimmed: false, parked: false, checkpoint: 0 }
+}
+
+@c_fn("fn_demand_event")
+pub fn window_event(_hook: u64, event: u32, hwnd: u64, object: i32, child: i32, _thread: u32, _time: u32) {
+    // Out-of-context callbacks are delivered to the thread that installed the hooks.
+    if hwnd == 0 || object != 0 || child != 0 { return }
+    if event == 3 || event == 0x16 || event == 0x17 || (event >= 0x8001 && event <= 0x8004) ||
+       event == 0x800b || event == 0x8017 || event == 0x8018 {
+        provide { Api } { let _ = Api.post_thread(Api.current_thread(),CHANGE_MESSAGE,0,0) }
+    }
+}
+
+pub fn watch_windows() -> [u64;4] needs { Api } {
+    let cb = std.ffi.CFn.raw(Api.callback())
+    [Api.hook(3,3,0,cb,0,0,0), Api.hook(0x16,0x17,0,cb,0,0,0),
+     Api.hook(0x8001,0x800b,0,cb,0,0,0), Api.hook(0x8017,0x8018,0,cb,0,0,0)]
+}
+
+pub fn listen(hwnd: u64) -> u64 needs { Api } {
+    // GUID_CONSOLE_DISPLAY_STATE, notification payload is a DWORD.
+    let id = Guid { first: 0x6fe69556, second: 0x704a, third: 0x47a0, tail: 0x47da6f938dc2248f }
+    Api.power(hwnd,mut id,0)
+}
+
+pub fn listen_power_source(hwnd: u64) -> u64 needs { Api } {
+    let id = Guid { first: 0x5d3e9a59, second: 0xe9d5, third: 0x4b00, tail: 0x486551ff34ffbda6 }
+    Api.power(hwnd,mut id,0)
+}
+
+pub fn battery_now(previous: bool) -> bool needs { Api } {
+    let status = PowerStatus { ac: 255, battery_flags: 255, percent: 255, saver: 0, remaining: 0, full: 0 }
+    if Api.system_power(mut status) == 0 || status.ac == 255 { return previous }
+    status.ac == 0 && (status.battery_flags == 255 || (status.battery_flags & 128) == 0)
+}
+
+pub fn label(reason: u32) -> str {
+    if reason == 1 { "covered" } else if reason == 2 { "session-locked" } else if reason == 3 { "display-off" }
+    else if reason == 4 { "suspended" } else if reason == 5 { "on-battery" } else if reason == 7 { "app-focused" }
+    else if reason == 8 { "app-maximized" } else if reason == 9 { "app-fullscreen" } else { "visible" }
+}
+
+pub fn sample(mut p: Policy, now: u64, rules: PowerPlayback, windows: WindowPlayback, monitor: u64) needs { Api, feather.win.Api, feather.occlusion.Api } {
+    if !p.enabled { return }
+    let power = if p.testing { power_decision(rules,p.override_reason == 3 || p.override_reason == 6,
+          p.override_reason == 5 || p.override_reason == 6,p.override_reason == 4,p.override_reason == 2) }
+        else { power_decision(rules,p.display_off,p.on_battery,p.suspended,p.locked) }
+    let app = if p.testing {
+        let test_reason = p.override_reason
+        let kind = if test_reason >= 17 { test_reason - 10 } else { test_reason }
+        p.active_window = feather.occlusion.ActiveWindow { reason: kind, primary: test_reason < 17 }
+        if kind == 1 { PowerDecision { reason: 1, release_worker: false } }
+        else { window_decision(windows,p.active_window) }
+    } else {
+        let interval = if p.window_events { 5000u64 } else { 500u64 }
+        if p.sampled == 0 || now-p.sampled >= interval {
+            p.sampled = now
+            p.scans += 1
+            p.active_window = feather.occlusion.active_window(monitor)
+        }
+        window_decision(windows,p.active_window)
+    }
+    let next = if power.release_worker || (power.reason != 0 && !app.release_worker) { power } else { app }
+    if next.reason != p.reason || next.release_worker != p.release_worker {
+        p.reason = next.reason; p.release_worker = next.release_worker; p.since = now; p.pause_trimmed = false
+    }
+}
+
+pub fn held(reason: u32, elapsed: u64) -> bool { reason >= 2 || (reason == 1 && elapsed >= 750) }
+
+pub fn retire(reason: u32, elapsed: u64, low_memory: bool) -> bool {
+    (reason == 1 || reason == 2 || reason == 4) &&
+        (elapsed >= 45000 || (reason >= 2 && elapsed >= 2000) || (low_memory && elapsed >= 3000))
+}
+
+test "Window playback applies the most specific foreground rule and scopes Pause" {
+    let stock = default_window_playback()
+    let focus = feather.occlusion.ActiveWindow { reason: 7, primary: true }
+    let maximized = feather.occlusion.ActiveWindow { reason: 8, primary: true }
+    let fullscreen = feather.occlusion.ActiveWindow { reason: 9, primary: false }
+    assert window_decision(stock,focus).reason == 0
+    assert window_decision(stock,maximized).reason == 8
+    assert window_decision(stock,fullscreen).reason == 0
+    let selected = WindowPlayback { focused: "pause", maximized: "stop", fullscreen: "pauseall" }
+    assert window_decision(selected,focus).reason == 7
+    assert window_decision(selected,maximized).release_worker
+    assert window_decision(selected,fullscreen).reason == 9
+    assert !window_decision(selected,fullscreen).release_worker
+    assert !valid_window_playback(WindowPlayback { focused: "stop", maximized: "run", fullscreen: "run" })
+    assert !retire(9,90000,true)
+    let mute = WindowPlayback { focused: "mute", maximized: "run", fullscreen: "pause" }
+    assert valid_window_playback(mute)
+    assert window_decision(mute,focus).reason == 0
+    let policy = init(true,true)
+    policy.active_window = focus
+    assert muted(policy,mute)
+}
+
+test "Demand debounce and resource retirement use distinct thresholds" {
+    assert !held(1,749)
+    assert held(1,750)
+    assert held(3,0)
+    assert !retire(0,90000,true)
+    assert !retire(1,44999,false)
+    assert retire(1,45000,false)
+    assert retire(1,3000,true)
+    assert !retire(2,1999,false)
+    assert retire(2,2000,false)
+    assert !retire(3,90000,true) && !retire(5,90000,true)
+}
+
+test "Display sleep and battery actions keep their independent priority and stop meaning" {
+    let stock = default_power_playback()
+    assert power_decision(stock,false,true,false,false).reason == 0
+    assert power_decision(stock,true,false,false,false).release_worker
+    let rules = PowerPlayback { displaySleep: "pause", onBattery: "stop" }
+    assert power_decision(rules,true,false,false,false).reason == 3
+    assert !power_decision(rules,true,false,false,false).release_worker
+    assert power_decision(rules,true,true,false,false).reason == 5
+    assert power_decision(rules,true,true,false,false).release_worker
+    assert power_decision(stock,false,false,false,true).reason == 2
+    assert !valid_power_playback(PowerPlayback { displaySleep: "mute", onBattery: "run" })
+}
+

@@ -1,0 +1,101 @@
+namespace bloodvp.core
+
+pub extern service Native {
+    @indirect fn device_of(f: u64, child: u64, mut device: bloodvp.com.Out)
+    @indirect fn sample_time(f: u64, sample: u64, mut time: bloodvp.com.Time) -> i32
+    @indirect fn blob_size(f: u64, attrs: u64, key: bloodvp.com.Guid, mut size: bloodvp.com.Word) -> i32
+    @indirect fn lock(f: u64, buffer: u64, mut bytes: bloodvp.com.Out, max: u64, mut length: bloodvp.com.Word) -> i32
+    @indirect fn simple(f: u64, obj: u64) -> i32
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { bloodvp.packet.Io, Native, bloodvp.mft.Api, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.callback.Events } {
+            let code = run()?
+            if code != 0 { bloodvp.win.Api.exit_process(code) }
+        }
+    }
+}
+
+priv fn same(addr: u64, text: str) -> bool needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u16>(addr)
+    for i in 0..text.len() {
+        if p.read_at(i) != text.byte(i).to_u16() { return false }
+    }
+    p.read_at(text.len()) == 0
+}
+
+pub fn clock() -> i64 needs { bloodvp.win.Api, bloodvp.desktop.Api } {
+    let t = bloodvp.com.Time { value: 0 }
+    let _ = bloodvp.win.Api.qpc(mut t)
+    t.value
+}
+
+pub fn mark(stage: str) needs { bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("stage=${stage} qpc=${clock()} tick_ms=${bloodvp.win.Api.tick()}\n")?
+}
+
+pub fn report_error(stage: str, hr: i32, code: u32) -> u32 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let verdict = if code == 24 { "UNSUPPORTED" } else { "FAIL" }
+    std.sys.Stdio.write_out("${verdict} stage=${stage} HRESULT=${hr}\n")?
+    code
+}
+
+priv fn run() -> u32 needs { bloodvp.packet.Io, std.Unsafe, Native, bloodvp.mft.Api, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.callback.Events, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = bloodvp.com.Word { value: 0 }
+    let argv = bloodvp.win.Api.argv(bloodvp.win.Api.command_line(), mut n)
+    if argv == 0 { return 10 }
+    defer { let _ = bloodvp.win.Api.free(argv) }
+    let args = std.ffi.Ptr.from_raw<u64>(argv)
+    if n.value == 4 && same(args.read_at(1), "desktop") {
+        let _ = bloodvp.desktop.Api.dpi_awareness(-4)
+        let control = bloodvp.desktop.open(args.read_at(3))
+        if control == 0 { return report_error("desktop_control_open", -2147467259, 21)? }
+        defer bloodvp.desktop.close(control)
+        return session(args.read_at(2),12,control)?
+    }
+    let mode = if n.value == 3 || n.value == 4 { cli_mode(args.read_at(1)) } else { 99u32 }
+    let capture = if n.value == 4 && mode == 5 { args.read_at(3) } else { 0u64 }
+    if mode == 99 || (n.value == 4 && mode != 5 && mode != 9) || (mode == 9 && n.value != 4) {
+        std.sys.Stdio.write_out("Usage: BloodVP.exe [play | play-loop | vp | demux | decode-only | quality-test | lifecycle-test | repeat-test | timing-test] LOCAL_VIDEO [QUALITY_RAW_BGRA] or reopen-test FIRST_VIDEO SECOND_VIDEO\n")?
+        return 11
+    }
+    let freq = bloodvp.com.Time { value: 0 }
+    let _ = bloodvp.win.Api.qpf(mut freq)
+    std.sys.Stdio.write_out("qpc_frequency=${freq.value}\n")?
+    mark("blood_entry")?
+    let rc = session(args.read_at(2), if mode == 9 { 6u32 } else { mode }, capture)?
+    if rc == 0 && mode == 9 {
+        mark("reopen_after_cleanup")?
+        rc = session(args.read_at(3), 1, 0)?
+    }
+    mark("cleanup_done")?
+    rc
+}
+
+priv fn session(path: u64, mode: u32, capture: u64) -> u32 needs { bloodvp.packet.Io, std.Unsafe, Native, bloodvp.mft.Api, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.callback.Events, std.sys.Stdio } fails { std.sys.IoError } {
+    let hr = bloodvp.media.Mf.co_init(0, 0)
+    if hr < 0 { return report_error("CoInitializeEx", hr, 21)? }
+    defer bloodvp.media.Mf.co_exit()
+    hr = bloodvp.media.Mf.startup(0x00020070, 0)
+    if hr < 0 { return report_error("MFStartup", hr, 21)? }
+    defer { let _ = bloodvp.media.Mf.shutdown() }
+    mark("mf_ready")?
+    if mode == 0 { return bloodvp.demux.run(path)? }
+    bloodvp.mft.run(path, mode, capture)?
+}
+
+priv fn cli_mode(arg: u64) -> u32 needs { std.Unsafe } {
+    if same(arg, "validate") { return 13 }
+    if same(arg, "demux") { return 0 }
+    if same(arg, "decode-only") { return 1 }
+    if same(arg, "vp") || same(arg, "vp-fallback") { return 3 }
+    if same(arg, "quality-test") { return 5 }
+    if same(arg, "lifecycle-test") { return 6 }
+    if same(arg, "play") { return 7 }
+    if same(arg, "timing-test") { return 8 }
+    if same(arg, "reopen-test") { return 9 }
+    if same(arg, "play-loop") { return 10 }
+    if same(arg, "repeat-test") { return 11 }
+    99
+}

@@ -1,0 +1,160 @@
+namespace bloodvp.presenter
+
+@derive(Copy)
+pub struct Plan { video: u64, vc: u64, enumerator: u64, vp: u64, target: u64, output: u64, query: u64, swap: u64, ctx4: u64, fence: u64, complete: u64, w: u32, h: u32, back: u64, cache: u64 }
+
+pub fn empty() -> Plan { Plan { video: 0, vc: 0, enumerator: 0, vp: 0, target: 0, output: 0, query: 0, swap: 0, ctx4: 0, fence: 0, complete: 0, w: 0, h: 0, back: 0, cache: 0 } }
+
+pub fn close(p: Plan) needs { std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api } {
+    // Views must die before the resources and swap chain they reference.
+    clear_inputs(p.cache)
+    if p.cache != 0 { let _ = bloodvp.win.Api.free(p.cache) }
+    bloodvp.com.release(p.output)
+    bloodvp.com.release(p.back)
+    bloodvp.com.release(p.swap)
+    bloodvp.com.release(p.fence)
+    if p.complete != 0 { let _ = bloodvp.win.Api.close_handle(p.complete) }
+    bloodvp.com.release(p.ctx4)
+    bloodvp.com.release(p.query)
+    bloodvp.com.release(p.target)
+    bloodvp.com.release(p.vp)
+    bloodvp.com.release(p.enumerator)
+    bloodvp.com.release(p.vc)
+    bloodvp.com.release(p.video)
+}
+
+pub fn setup(mut p: Plan, dev: u64, ctx: u64, hwnd: u64, w: u32, h: u32, ow: u32, oh: u32, num: u32, den: u32, legacy: bool) -> i32 needs { bloodvp.render.Gpu, bloodvp.com.Call, std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.callback.Events } {
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 || w > 7680 || h > 4320 || num == 0 || den == 0 { return -2147024809 }
+    let o = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.query(dev, bloodvp.com.guid(0x10ec4d5b, 0x975a, 0x4689, 0xb9e4d0aac30fe333), mut o)
+    if hr < 0 { return hr }
+    p.video = o.value
+    hr = bloodvp.com.query(ctx, bloodvp.com.guid(0x61f21c45, 0x3c0e, 0x4a74, 0x9cea67100d9ad5e4), mut o)
+    if hr < 0 { return hr }
+    p.vc = o.value
+    let content = bloodvp.render.Content { frame_format: 0, in_num: num, in_den: den, iw: w, ih: h, out_num: num, out_den: den, ow, oh, usage: 0 }
+    hr = bloodvp.render.Gpu.enumerator(bloodvp.com.slot(p.video, 10), p.video, content, mut o)
+    if hr < 0 { return hr }
+    p.enumerator = o.value
+    hr = bloodvp.render.Gpu.processor(bloodvp.com.slot(p.video, 4), p.video, p.enumerator, 0, mut o)
+    if hr < 0 { return hr }
+    p.vp = o.value
+    hr = bloodvp.render.Gpu.make_query(bloodvp.com.slot(dev, 24), dev, bloodvp.render.Query { kind: 0, misc: 0 }, mut o)
+    if hr < 0 { return hr }
+    p.query = o.value
+    hr = bloodvp.com.query(ctx, bloodvp.com.guid(0x917600da, 0xf58c, 0x4c33, 0x98d83e15b390fa24), mut o)
+    if hr < 0 { return hr }
+    p.ctx4 = o.value
+    let dev5 = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.query(dev, bloodvp.com.guid(0x8ffde202, 0xa0e7, 0x45df, 0x9e01e837801b5ea0), mut dev5)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(dev5.value)
+    let fence_iid = bloodvp.com.guid(0xaffde9d1, 0x1df7, 0x4bb7, 0x8a340f46251dab80)
+    hr = bloodvp.render.Gpu.make_fence(bloodvp.com.slot(dev5.value, 68), dev5.value, 0, 0, fence_iid, mut o)
+    if hr < 0 { return hr }
+    p.fence = o.value
+    p.complete = bloodvp.callback.Events.create(0, 0, 0, 0)
+    if p.complete == 0 { return -2147467259 }
+    let vc = p.vc
+    bloodvp.render.Gpu.set_source(bloodvp.com.slot(vc, 30), vc, p.vp, 0, 1, bloodvp.render.Rect { left: 0, top: 0, right: w.to_i32(), bottom: h.to_i32() })
+    if ow != w || oh != h {
+        let rect = bloodvp.render.Rect { left: 0, top: 0, right: ow.to_i32(), bottom: oh.to_i32() }
+        bloodvp.render.Gpu.set_target(bloodvp.com.slot(vc, 13), vc, p.vp, 1, rect)
+        bloodvp.render.Gpu.set_source(bloodvp.com.slot(vc, 31), vc, p.vp, 0, 1, rect)
+    }
+    bloodvp.render.Gpu.stream_mode(bloodvp.com.slot(vc, 37), vc, p.vp, 0, 0)
+    bloodvp.render.Gpu.stream_color(bloodvp.com.slot(vc, 28), vc, p.vp, 0, bloodvp.com.Word { value: 20 })
+    bloodvp.render.Gpu.output_color(bloodvp.com.slot(vc, 15), vc, p.vp, bloodvp.com.Word { value: 0 })
+    hr = bloodvp.render.make_swap(dev, hwnd, ow, oh, mut o)
+    if hr < 0 { return hr }
+    p.swap = o.value
+    p.w = ow
+    p.h = oh
+    if !legacy {
+        // One retained decoder texture and at most 32 slice views. No pixels
+        // are copied or allocated by this cache. OOM simply disables it.
+        p.cache = bloodvp.win.Api.alloc(0x40, 33 * 8)
+        let back = bloodvp.com.Out { value: 0 }
+        hr = backbuffer(p.swap, mut back)
+        if hr < 0 { return hr }
+        let view = bloodvp.com.Out { value: 0 }
+        hr = output_view(p, back.value, mut view)
+        if hr >= 0 {
+            // D3D11 rotates logical buffer zero automatically on Present.
+            // This fixed-size swap chain never calls ResizeBuffers; teardown
+            // releases these references before releasing the swap chain.
+            p.back = back.value
+            p.output = view.value
+            return 0
+        }
+        bloodvp.com.release(back.value)
+        // Only a capability rejection selects the fallback. Surface OOM and
+        // device errors rather than growing memory on a failing device.
+        if hr != -2147024809 && hr != -2005270524 && hr != -2147467263 { return hr }
+    }
+    setup_legacy(mut p, dev, ow, oh)
+}
+
+priv fn setup_legacy(mut p: Plan, dev: u64, w: u32, h: u32) -> i32 needs { bloodvp.render.Gpu, std.Unsafe } {
+    let o = bloodvp.com.Out { value: 0 }
+    let t = bloodvp.render.Texture { w, h, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 0, bind: 32, cpu: 0, misc: 0 }
+    let hr = bloodvp.render.Gpu.texture(bloodvp.com.slot(dev, 5), dev, t, 0, mut o)
+    if hr < 0 { return hr }
+    p.target = o.value
+    hr = output_view(p, p.target, mut o)
+    if hr < 0 { return hr }
+    p.output = o.value
+    0
+}
+
+pub fn backbuffer(swap: u64, mut back: bloodvp.com.Out) -> i32 needs { bloodvp.render.Gpu, std.Unsafe } {
+    bloodvp.render.Gpu.get_buffer(bloodvp.com.slot(swap, 9), swap, 0, bloodvp.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), mut back)
+}
+
+// Only the playback worker touches this allocation. submit retires all GPU
+// reads before returning, so replacing a texture cannot retire an in-flight view.
+priv fn clear_inputs(cache: u64) needs { std.Unsafe, bloodvp.com.Call } {
+    if cache == 0 { return }
+    let slots = std.ffi.MutPtr.from_raw<u64>(cache)
+    for i in 1u64..33u64 {
+        bloodvp.com.release(slots.add(i).read())
+        slots.add(i).write(0)
+    }
+    bloodvp.com.release(slots.read())
+    slots.write(0)
+}
+
+pub fn input_view(p: Plan, texture: u64, slice: u32, mut out: bloodvp.com.Out) -> i32 needs { std.Unsafe, bloodvp.com.Call, bloodvp.render.Gpu } {
+    let desc = bloodvp.render.Input { fourcc: 0, dimension: 1, mip: 0, slice }
+    if p.cache == 0 || slice >= 32 {
+        return bloodvp.render.Gpu.input_view(bloodvp.com.slot(p.video, 8), p.video, texture, p.enumerator, desc, mut out)
+    }
+    let slots = std.ffi.MutPtr.from_raw<u64>(p.cache)
+    if slots.read() != texture {
+        clear_inputs(p.cache)
+        let _ = bloodvp.com.Call.drop_ref(bloodvp.com.slot(texture, 1), texture)
+        slots.write(texture)
+    }
+    let entry = slots.add(slice.to_u64() + 1)
+    let view = entry.read()
+    if view != 0 {
+        let _ = bloodvp.com.Call.drop_ref(bloodvp.com.slot(view, 1), view)
+        out.value = view
+        return 0
+    }
+    let hr = bloodvp.render.Gpu.input_view(bloodvp.com.slot(p.video, 8), p.video, texture, p.enumerator, desc, mut out)
+    if hr >= 0 {
+        let _ = bloodvp.com.Call.drop_ref(bloodvp.com.slot(out.value, 1), out.value)
+        entry.write(out.value)
+    }
+    hr
+}
+
+priv fn output_view(p: Plan, tex: u64, mut view: bloodvp.com.Out) -> i32 needs { bloodvp.render.Gpu, std.Unsafe } {
+    let desc = bloodvp.render.Output { dimension: 1, mip: 0, first_slice: 0, array_size: 0 }
+    bloodvp.render.Gpu.output_view(bloodvp.com.slot(p.video, 9), p.video, tex, p.enumerator, desc, mut view)
+}
+
+pub fn present(p: Plan) -> i32 needs { bloodvp.render.Gpu, std.Unsafe } {
+    bloodvp.render.Gpu.present(bloodvp.com.slot(p.swap, 8), p.swap, 1, 0)
+}

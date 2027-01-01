@@ -1,0 +1,174 @@
+namespace feather.win
+
+@repr(C) @derive(Copy)
+pub struct Out { value: u64 }
+@repr(C) @derive(Copy)
+pub struct Word { value: u32 }
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+@repr(C) @derive(Copy)
+pub struct WindowClass { size: u32, style: u32, proc: u64, cls_extra: i32, win_extra: i32, instance: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: u64, small_icon: u64 }
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64, message: u32, wparam: u64, lparam: i64, time: u32, x: i32, y: i32, private_data: u32 }
+
+pub extern service Api {
+    fn registry(key: u64, subkey: u64, name: u64, flags: u32, ty: u64, buffer: u64, mut size: Word) -> i32 = "RegGetValueW"
+    fn environment(name: u64, buffer: u64, size: u32) -> u32 = "GetEnvironmentVariableW"
+    fn create_file(path: u64, access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn write(handle: u64, @ptr bytes: [u8], count: u32, mut wrote: Word, ov: u64) -> i32 = "WriteFile"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(addr: u64) -> u64 = "LocalFree"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn module_path(module: u64, out: u64, size: u32) -> u32 = "GetModuleFileNameW"
+    fn load(path: u64) -> u64 = "LoadLibraryW"
+    fn proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn unload(module: u64) -> i32 = "FreeLibrary"
+    fn utf16(cp: u32, flags: u32, @ptr bytes: [u8], len: i32, out: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn utf8(cp: u32, flags: u32, src: u64, len: i32, @ptr mut out: [u8], cap: i32, def: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn command_line() -> u64 = "GetCommandLineW"
+    fn argv(line: u64, mut count: Word) -> u64 = "CommandLineToArgvW"
+    fn error() -> u32 = "GetLastError"
+    fn tick() -> u64 = "GetTickCount64"
+    fn pid() -> u32 = "GetCurrentProcessId"
+    fn exit(code: u32) = "ExitProcess"
+    fn register(cls: WindowClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, params: u64) -> u64 = "CreateWindowExW"
+    fn default_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW"
+    fn quit(code: i32) = "PostQuitMessage"
+    fn post(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn get(mut msg: Msg, hwnd: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn translate(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Msg) -> i64 = "DispatchMessageW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn client(hwnd: u64, mut rect: Rect) -> i32 = "GetClientRect"
+    fn foreground(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn dpi(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn cursor(instance: u64, name: u64) -> u64 = "LoadCursorW"
+    fn attribute(hwnd: u64, attr: u32, value: Word, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn co_exit() = "CoUninitialize"
+    fn co_free(p: u64) = "CoTaskMemFree"
+    @c_symbol("fn_window") fn callback() -> std.ffi.CFn<fn(u64,u32,u64,i64) -> i64>;
+}
+
+@c_fn("fn_window")
+pub fn window(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { Api } {
+        if msg == 0x10 { let _ = Api.post(hwnd, 0x8001, 0, 0); return 0 }
+        if msg == 5 { let _ = Api.post(hwnd, 0x8002, wp, lp) }
+        if msg == 0x8020 { let _ = Api.post(hwnd,0x8021,wp,lp); return 0 }
+        if msg == 0x2b1 { let _ = Api.post(hwnd,0x8024,wp,lp); return 0 }
+        if msg == 0x7e || msg == 0x1a { let _ = Api.post(hwnd,feather.demand.CHANGE_MESSAGE,0,0) }
+        if msg == 0x218 {
+            if wp == 4 || wp == 7 || wp == 10 || wp == 18 { let _ = Api.post(hwnd,0x8025,wp,0); return 1 }
+            if wp == 0x8013 && lp != 0 {
+                provide { std.Unsafe } {
+                    let data = std.ffi.Ptr.from_raw<u32>(lp.to_u64())
+                    if data.read_at(0) == 0x6fe69556 && data.read_at(1) == 0x47a0704a && data.read_at(2) == 0x8dc2248f && data.read_at(3) == 0x47da6f93 && data.read_at(4) == 4 {
+                        let _ = Api.post(hwnd,0x8025,wp,data.read_at(5).to_i64())
+                    }
+                    if data.read_at(0) == 0x5d3e9a59 && data.read_at(1) == 0x4b00e9d5 && data.read_at(2) == 0x34ffbda6 && data.read_at(3) == 0x486551ff && data.read_at(4) == 4 {
+                        let _ = Api.post(hwnd,0x8025,feather.demand.POWER_SOURCE_EVENT,data.read_at(5).to_i64())
+                    }
+                }
+                return 1
+            }
+        }
+        if msg == 2 { Api.quit(0); return 0 }
+        Api.default_proc(hwnd,msg,wp,lp)
+    }
+}
+
+pub fn wide(s: str) -> u64 needs { Api } {
+    let bytes = std.bytes.of_str(s)
+    let n = Api.utf16(65001, 8, bytes, bytes.len().to_i32(), 0, 0)
+    if n <= 0 { return Api.alloc(0x40, 2) }
+    let p = Api.alloc(0x40, (n.to_u64()+1)*2)
+    if p != 0 { let _ = Api.utf16(65001,8,bytes,bytes.len().to_i32(),p,n) }
+    p
+}
+
+pub fn text(p: u64) -> str needs { Api, std.Unsafe } {
+    if p == 0 { return "" }
+    let empty = Vec.new<u8>()
+    let n = Api.utf8(65001,0,p,-1,mut empty,0,0,0)
+    if n <= 1 || n > 1048576 { return "" }
+    let bytes = Vec.filled<u8>(n.to_u64(),0)
+    let got = Api.utf8(65001,0,p,-1,mut bytes,n,0,0)
+    if got != n { return "" }
+    try { std.text.from_utf8_slice(bytes[0..n.to_u64()-1])? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn args() -> Vec<str> needs { Api, std.Unsafe } {
+    let n = Word { value: 0 }
+    let p = Api.argv(Api.command_line(),mut n)
+    let out = Vec.new<str>()
+    if p == 0 { return out }
+    defer { let _ = Api.free(p) }
+    for i in 0..n.value.to_u64() { out.push(text(std.ffi.Ptr.from_raw<u64>(p).read_at(i))) }
+    out
+}
+
+pub fn exe_dir() -> str needs { Api, std.Unsafe } {
+    let p = Api.alloc(0x40,65536)
+    if p == 0 { return "" }
+    defer { let _ = Api.free(p) }
+    let _ = Api.module_path(0,p,32768)
+    try { std.path.parent(text(p).replace("\\","/"))? } catch { std.NotFound { .. } => "" }
+}
+
+pub fn create_window(visible: bool) -> u64 needs { Api } {
+    let name = wide("FeatherNext.Window.v1")
+    let title = wide("Feather Next")
+    defer { let _ = Api.free(name); let _ = Api.free(title) }
+    let instance = Api.module(0)
+    let cls = WindowClass { size: 80, style: 3, proc: std.ffi.CFn.raw(Api.callback()), cls_extra: 0, win_extra: 0, instance, icon: 0, cursor: Api.cursor(0,32512), brush: 0, menu: 0, name, small_icon: 0 }
+    let _ = Api.register(cls)
+    let hwnd = Api.create(0,name,title,if visible { 0x00cf0000u32 } else { 0u32 },-2147483648,-2147483648,1260,810,0,0,instance,0)
+    if hwnd != 0 { let _ = Api.attribute(hwnd,20,Word { value: 1 },4) }
+    hwnd
+}
+
+pub fn msg() -> Msg { Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_data: 0 } }
+pub fn get(p: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read_at(i) }
+pub fn put(p: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).add(i).write(v) }
+pub fn slot(p: u64, i: u64) -> u64 needs { std.Unsafe } { get(get(p,0),i) }
+
+pub fn blob(s: str) -> u64 needs { std.Unsafe, Api } {
+    let p = Api.alloc(0x40,s.len()+1)
+    if p == 0 { return 0 }
+    for i in 0..s.len() { std.ffi.MutPtr.from_raw<u8>(p).add(i).write(s.byte(i)) }
+    p
+}
+
+pub fn blob_text(p: u64) -> str needs { std.Unsafe } {
+    if p == 0 { return "" }
+    let bytes = Vec.new<u8>()
+    let src = std.ffi.Ptr.from_raw<u8>(p)
+    for i in 0..1048576u64 {
+        let b = src.read_at(i)
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn log(event: str) needs { std.Unsafe, Api } {
+    let path = wide(std.path.join(exe_dir(),"session.jsonl"))
+    defer { let _ = Api.free(path) }
+    let file = Api.create_file(path,4,7,0,4,0x80,0)
+    if file == 0xffffffffffffffff { return }
+    defer { let _ = Api.close(file) }
+    let line = "{\"tickMs\":${Api.tick()},\"pid\":${Api.pid()},\"event\":${std.json.encode(event)}}\n"
+    let wrote = Word { value: 0 }
+    let bytes = std.bytes.of_str(line)
+    let _ = Api.write(file,bytes,bytes.len().to_u32(),mut wrote,0)
+}
+
+
+
+
+

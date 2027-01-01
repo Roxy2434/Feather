@@ -1,0 +1,19 @@
+[package]
+name = "feather-integrated-mpv-worker"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+default = []
+diagnostic-faults = []
+
+[dependencies]
+frame-video = { path = "../reference/frame-video" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

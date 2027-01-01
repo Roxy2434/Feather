@@ -1,0 +1,910 @@
+namespace feather.wallpaper
+
+@derive(std.Json)
+pub struct Choice { label: str, value: std.json.Value }
+@derive(std.Json)
+pub struct Property { key: str, label: str, kind: str, condition: str, order: f64, min: f64, max: f64, step: f64, choices: Vec<Choice>, value: std.json.Value, mode: str = "", fileType: str = "", webBuiltin: bool = false, disabledcondition: str = "", noneditable: bool = false }
+@derive(std.Json)
+pub struct Setting { path: str, key: str, value: std.json.Value }
+@derive(std.Json)
+pub struct Layout { key: str, kind: str, label: str, condition: str, order: f64 }
+pub struct Project { entry: str, manifest: str, kind: str, title: str, properties: Vec<Property>, layout: Vec<Layout>, skipped: u64, preset: std.json.Value, web_audio_supported: bool = false }
+@derive(std.Json)
+pub struct Found { path: str, title: str, kind: str }
+
+pub fn settings_capacity() -> u64 { 4 * 1024 * 1024 }
+pub fn settings_mapping_size() -> u32 { (4096 + settings_capacity()).to_u32() }
+
+pub fn is_web(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with("/project.json") || lower.ends_with("/index.html")
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    try { value.get(key)? } catch { std.NotFound { .. } => .Null }
+}
+
+priv fn string(value: std.json.Value) -> str {
+    if value is .Str { value: s } { s.clone() } else { "" }
+}
+
+priv fn number(value: std.json.Value, fallback: f64) -> f64 {
+    if value is .Number { value: n } {
+        try { std.num.parse_f64(n.text)? } catch { std.Malformed { .. } => fallback }
+    } else { fallback }
+}
+
+priv fn label(value: std.json.Value, fallback: str) -> str {
+    let s = string(value)
+    if s.is_empty() || s.len() > 240 { fallback.clone() } else { s }
+}
+
+priv fn safe_key(key: str) -> bool {
+    if key.is_empty() || key == "__proto__" || key == "constructor" || key == "prototype" { return false }
+    for b in std.bytes.of_str(key) {
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn color(value: std.json.Value) -> bool {
+    let s = string(value)
+    if s.len() > 64 { return false }
+    let parts = s.split(" ")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        let x = try { std.num.parse_f64(part)? } catch { std.Malformed { .. } => { return false } }
+        if !(x >= 0.0 && x <= 1.0) { return false }
+    }
+    true
+}
+
+priv fn hex_digit(byte: u8) -> u64 {
+    if byte >= 48 && byte <= 57 { return (byte-48).to_u64() }
+    if byte >= 65 && byte <= 70 { return (byte-55).to_u64() }
+    if byte >= 97 && byte <= 102 { return (byte-87).to_u64() }
+    16
+}
+
+priv fn color_default(value: std.json.Value) -> std.json.Value {
+    let hex = string(value)
+    let short = hex.len() == 4
+    if (!short && hex.len() != 7) || !hex.starts_with("#") { return value.clone() }
+    let rgb = ""
+    for i in 0u64..3u64 {
+        let hi = hex_digit(hex.byte(if short { 1+i } else { 1+i*2 }))
+        let lo = if short { hi } else { hex_digit(hex.byte(2+i*2)) }
+        if hi >= 16 || lo >= 16 { return value.clone() }
+        let pixel = hi*16+lo
+        // Round the byte channel to eight decimal places in the runtime's RGB triplet.
+        let digits = "${100000000+(pixel%255*100000000+127)/255}"
+        let separator = if i == 0 { "" } else { " " }
+        rgb = "${rgb}${separator}${pixel/255}.${digits[1..9]}"
+    }
+    .Str { value: rgb }
+}
+
+priv fn same_choice(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Number { .. } && b is .Number { .. } { return number(a,1.0e100) == number(b,-1.0e100) }
+    std.json.encode(a) == std.json.encode(b)
+}
+
+pub fn valid(p: Property, value: std.json.Value) -> bool {
+    if is_web_media(p.kind) { return value is .Str { .. } && string(value).is_empty() }
+    if p.kind == "usershortcut" { return value is .Str { .. } && string(value).is_empty() }
+    if p.kind == "bool" { return value is .Bool { .. } }
+    if p.kind == "color" { return color(value) }
+    if p.kind == "textinput" { return value is .Str { .. } && string(value).len() <= 1024 }
+    if p.kind == "scenetexture" {
+        if !(value is .Str { .. }) { return false }
+        let path = string(value)
+        return path.is_empty() || safe_asset_path(path)
+    }
+    if p.kind == "slider" {
+        let n = number(value,1.0e100)
+        return n >= p.min && n <= p.max
+    }
+    for choice in p.choices { if same_choice(choice.value,value) { return true } }
+    false
+}
+
+priv fn web_color_value(value: std.json.Value) -> bool {
+    value is .Str { .. } && string(value).len() <= 64
+}
+
+priv fn describe(key: str, raw: std.json.Value, web: bool) -> Option<Property> {
+    if !safe_key(key) { return .None }
+    let kind = std.text.ascii_lower_str(string(field(raw,"type")))
+    if kind != "bool" && kind != "slider" && kind != "color" && kind != "combo" && kind != "textinput" &&
+        kind != "scenetexture" && kind != "usershortcut" && !is_web_media(kind) { return .None }
+    let choices = Vec.new<Choice>()
+    if kind == "combo" {
+        if field(raw,"options") is .List { items } {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let value = field(item,"value")
+                if (value is .Str { .. } && string(value).len() <= 128) ||
+                   (value is .Number { .. } && number(value,1.0e100) < 1.0e99 && number(value,-1.0e100) > -1.0e99) {
+                    choices.push(Choice { label: label(field(item,"label"),std.json.encode(value)), value })
+                }
+            }
+        }
+    }
+    let min = number(field(raw,"min"),0.0)
+    let max = number(field(raw,"max"),100.0)
+    if !(min >= -1.0e9 && max <= 1.0e9 && min < max) { return .None }
+    let step = number(field(raw,"step"),1.0)
+    let condition = string(field(raw,"condition"))
+    let raw_value = field(raw,"value")
+    let mode = if is_web_media(kind) {
+        let authored = string(field(raw,"mode"))
+        if kind == "file" || authored.is_empty() { "ondemand" }
+        else if authored == "ondemand" || authored == "fetchall" { authored }
+        else { return .None }
+    } else { "" }
+    let file_type = if is_web_media(kind) {
+        if string(field(raw,"fileType")) == "video" { "video" } else { "image" }
+    } else { "" }
+    let value = if kind == "color" && !web { color_default(raw_value) }
+        else if is_web_media(kind) || kind == "usershortcut" || (kind == "textinput" && raw_value is .Null) { std.json.Value.Str { value: "" } }
+        else { raw_value }
+    let p = Property { condition, key: key.clone(), label: label(field(raw,"text"),key), kind, order: number(field(raw,"order"),0.0),
+        min, max, step: if step > 0.0 && step <= max-min { step } else { 1.0 }, choices, value, mode, fileType: file_type,
+        disabledcondition: string(field(raw,"disabledcondition")), noneditable: if field(raw,"noneditable") is .Bool { value } { value } else { false } }
+    // The schema range constrains user edits. A finite author default still
+    // belongs in the initial snapshot when it falls outside that range.
+    let author_number = number(p.value,1.0e100)
+    if (web && p.kind == "color" && web_color_value(p.value)) || valid(p,p.value) ||
+        (p.kind == "slider" && author_number >= -1.0e9 && author_number <= 1.0e9) { .Some(p) } else { .None }
+}
+
+priv fn safe_asset_path(entry: str) -> bool {
+    if entry.len() > 1024 { return false }
+    for part in entry.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") { return false }
+        for b in std.bytes.of_str(part) { if b < 32 || b == 58 || b == 92 { return false } }
+    }
+    true
+}
+
+pub fn external_image_path(path: str) -> str {
+    let normalized = path.replace("\\","/")
+    if normalized.len() < 8 || normalized.len() > 1024 || normalized.byte(1) != 58 || normalized.byte(2) != 47 { return "" }
+    let drive = normalized.byte(0)
+    if !((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) ||
+        !safe_asset_path(normalized[3..normalized.len()].clone()) { return "" }
+    let lower = std.text.ascii_lower_str(normalized)
+    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
+        lower.ends_with(".gif") || lower.ends_with(".mp4") { normalized } else { "" }
+}
+
+pub fn scene_shortcut(value: std.json.Value) -> Option<std.json.Value> {
+    if value is .Str { value: text } {
+        return if text.is_empty() { .Some(value.clone()) } else { .None }
+    }
+    let kind = string(field(value,"kind"))
+    let raw = string(field(value,"target"))
+    if raw.is_empty() || raw.len() > 2048 { return .None }
+    for byte in std.bytes.of_str(raw) {
+        if byte < 32 || byte == 127 { return .None }
+    }
+    let target = if kind == "cmd" { raw }
+    else if kind == "web" {
+        let lower = std.text.ascii_lower_str(raw)
+        let start = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return .None }
+        if raw.len() <= start || raw.byte(start) == 47 || raw.contains(" ") || raw.contains("\\") || raw.contains("\"") {
+            return .None
+        }
+        raw
+    } else if kind == "file" || kind == "directory" {
+        let path = raw.replace("\\","/")
+        if path.len() < 3 || path.byte(1) != 58 || path.byte(2) != 47 { return .None }
+        let drive = path.byte(0)
+        if !((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) { return .None }
+        if path.len() > 3 && !safe_asset_path(path[3..path.len()].clone()) { return .None }
+        path
+    } else { return .None }
+    let local = std.json.object()
+    local.push("kind",.Str { value: kind })
+    local.push("target",.Str { value: target })
+    .Some(local.finish())
+}
+
+pub fn is_web_media(kind: str) -> bool { kind == "file" || kind == "directory" }
+
+pub fn web_media_path(p: Property, path: str) -> str {
+    if !is_web_media(p.kind) { return "" }
+    let normalized = path.replace("\\","/")
+    if normalized.len() < 3 || normalized.len() > 1024 || normalized.byte(1) != 58 || normalized.byte(2) != 47 { return "" }
+    let drive = normalized.byte(0)
+    if !((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) { return "" }
+    let trailing = normalized.len() > 3 && normalized.ends_with("/")
+    let end = if trailing && p.kind == "directory" { normalized.len()-1 } else { normalized.len() }
+    if end > 3 && !safe_asset_path(normalized[3..end].clone()) { return "" }
+    if p.kind == "directory" { return normalized[0..end].clone() }
+    let lower = std.text.ascii_lower_str(normalized)
+    let supported = if p.fileType == "video" {
+        lower.ends_with(".webm") || lower.ends_with(".ogg") || lower.ends_with(".ogv")
+    } else {
+        lower.ends_with(".png") || lower.ends_with(".apng") || lower.ends_with(".jpg") ||
+        lower.ends_with(".jpeg") || lower.ends_with(".jfif") || lower.ends_with(".bmp") ||
+        lower.ends_with(".gif") || lower.ends_with(".svg") || lower.ends_with(".webp")
+    }
+    if supported { normalized } else { "" }
+}
+
+priv fn valid_saved(p: Property, value: std.json.Value) -> bool {
+    if is_web_media(p.kind) {
+        return valid(p,value) || !web_media_path(p,string(field(value,"webMedia"))).is_empty()
+    }
+    if p.kind == "usershortcut" { return scene_shortcut(value).is_some() }
+    valid(p,value) || (p.kind == "scenetexture" && !external_image_path(string(field(value,"externalImage"))).is_empty())
+}
+
+priv fn safe_entry(entry: str, kind: str) -> bool {
+    let lower = std.text.ascii_lower_str(entry)
+    if kind == "web" && !lower.ends_with(".html") { return false }
+    if kind == "scene" && !lower.ends_with(".json") && !lower.ends_with(".pkg") { return false }
+    if kind == "application" && !lower.ends_with(".exe") { return false }
+    if kind == "video" && !lower.ends_with(".mp4") && !lower.ends_with(".mkv") && !lower.ends_with(".webm") { return false }
+    safe_asset_path(entry)
+}
+
+pub fn empty_project() -> Project {
+    Project { entry: "", manifest: "", kind: "", title: "", properties: [], layout: [], skipped: 0, preset: .Null }
+}
+
+pub fn video_volume(value: std.json.Value) -> u64 {
+    let volume = number(value,25.0)
+    if !(volume >= 0.0 && volume <= 100.0) { return 25 }
+    volume.to_u64()
+}
+
+pub fn video_property() -> Property {
+    Property { key: "volume", label: "Âm lượng", kind: "slider", condition: "", order: 0.0,
+        min: 0.0, max: 100.0, step: 1.0, choices: [], value: .Number { value: std.json.Number { text: "25" } } }
+}
+
+priv fn video_number(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn video_position(key: str, label: str, condition: str, order: f64) -> Property {
+    Property { key: key.clone(), label: label.clone(), kind: "slider", condition: condition.clone(),
+        order, min: 0.0, max: 100.0, step: 1.0,
+        choices: [], value: video_number("50") }
+}
+
+pub fn video_properties(project: Project, placement: bool) -> Project {
+    let properties = Vec.new<Property>()
+    properties.push(video_property())
+    if placement {
+        properties.push(Property { key: "rate", label: "Tốc độ phát (%)", kind: "slider",
+            condition: "", order: 1.0, min: 10.0, max: 200.0, step: 1.0,
+            choices: [], value: video_number("100") })
+        properties.push(Property { key: "alignment", label: "Bố trí video", kind: "combo", condition: "", order: 10.0,
+        min: 0.0, max: 100.0, step: 1.0, choices: [
+            Choice { label: "Phủ kín", value: video_number("0") },
+            Choice { label: "Vừa khung", value: video_number("1") },
+            Choice { label: "Kéo giãn", value: video_number("2") },
+            Choice { label: "Kích thước gốc", value: video_number("3") },
+            Choice { label: "Tự do", value: video_number("4") },
+        ], value: video_number("0") })
+        properties.push(video_position("alignmentposition", "Vị trí", "alignment.value < 2", 11.0))
+        properties.push(video_position("alignmentx", "Vị trí ngang", "alignment.value == 3 || alignment.value == 4", 12.0))
+        properties.push(video_position("alignmenty", "Vị trí dọc", "alignment.value == 3 || alignment.value == 4", 13.0))
+        properties.push(Property { key: "alignmentz", label: "Thu phóng", kind: "slider", condition: "alignment.value == 4",
+            order: 13.5, min: 0.0, max: 200.0, step: 1.0, choices: [], value: video_number("100") })
+        properties.push(Property { key: "alignmentfliph", label: "Lật ngang", kind: "bool", condition: "", order: 14.0,
+            min: 0.0, max: 100.0, step: 1.0, choices: [], value: .Bool { value: false } })
+        properties.push(Property { key: "wec_e", label: "Chỉnh màu video", kind: "bool", condition: "", order: 16.0,
+            min: 0.0, max: 100.0, step: 1.0, choices: [], value: .Bool { value: false } })
+        properties.push(video_position("wec_brs", "Độ sáng", "wec_e.value == true", 17.0))
+        properties.push(video_position("wec_con", "Độ tương phản", "wec_e.value == true", 18.0))
+        properties.push(video_position("wec_sa", "Độ bão hòa", "wec_e.value == true", 19.0))
+        properties.push(video_position("wec_hue", "Sắc độ", "wec_e.value == true", 20.0))
+    }
+    let background = Property { key: "schemecolor", label: "Màu nền", kind: "color", condition: "", order: 15.0,
+        min: 0.0, max: 100.0, step: 1.0, choices: [], value: .Str { value: "0 0 0" } }
+    let authoredBackground = false
+    for property in project.properties {
+        if property.key == "schemecolor" && property.kind == "color" {
+            background = property.clone()
+            authoredBackground = true
+            break
+        }
+    }
+    if placement || authoredBackground { properties.push(background) }
+    let video = project.clone()
+    video.properties = properties
+    video
+}
+
+priv fn video_color_channel(value: std.json.Value) -> u64 {
+    (number(value,50.0) * 256.0 + 0.5).to_u64() + 1
+}
+
+pub fn video_color(properties: Vec<Property>) -> u64 {
+    let enabled = false
+    let midpoint = 12801u64
+    let brightness = midpoint
+    let contrast = midpoint
+    let saturation = midpoint
+    let hue = midpoint
+    for property in properties {
+        if property.key == "wec_e" && property.value is .Bool { value } { enabled = value }
+        if property.key == "wec_brs" && valid(property,property.value) { brightness = video_color_channel(property.value) }
+        if property.key == "wec_con" && valid(property,property.value) { contrast = video_color_channel(property.value) }
+        if property.key == "wec_sa" && valid(property,property.value) { saturation = video_color_channel(property.value) }
+        if property.key == "wec_hue" && valid(property,property.value) { hue = video_color_channel(property.value) }
+    }
+    if !enabled || (brightness == midpoint && contrast == midpoint && saturation == midpoint && hue == midpoint) { return 0 }
+    // A biased Q8.8 value per channel keeps the bypass distinct from four zero controls.
+    brightness + (contrast << 16) + (saturation << 32) + (hue << 48)
+}
+
+test "Native video color uses a neutral bypass and preserves zero-valued controls" {
+    let props = video_properties(empty_project(),true).properties
+    assert video_color(props) == 0
+    let updates = Vec.new<Property>()
+    for property in props {
+        let changed = property.clone()
+        if changed.key == "wec_e" { changed.value = .Bool { value: true } }
+        if changed.key == "wec_brs" { changed.value = video_number("0") }
+        updates.push(changed)
+    }
+    assert video_color(updates) == 1 + (12801u64 << 16) + (12801u64 << 32) + (12801u64 << 48)
+    assert video_color_channel(video_number("50.5")) == 12929
+}
+
+pub fn valid_video_rate(value: std.json.Value) -> bool {
+    let percent = number(value,0.0)
+    percent >= 10.0 && percent <= 200.0 && percent == percent.to_u64().to_f64()
+}
+
+pub fn video_rate(properties: Vec<Property>) -> u64 {
+    for property in properties {
+        if property.key == "rate" && valid_video_rate(property.value) {
+            return number(property.value,100.0).to_u64()
+        }
+    }
+    100
+}
+
+test "Native video playback rates use integer percentages and keep a normal default" {
+    let props = video_properties(empty_project(),true).properties
+    assert video_rate(props) == 100
+    let updated = Vec.new<Property>()
+    for property in props {
+        let changed = property.clone()
+        if changed.key == "rate" { changed.value = video_number("175") }
+        updated.push(changed)
+    }
+    assert video_rate(updated) == 175
+    assert video_rate(video_properties(empty_project(),false).properties) == 100
+    assert !valid_video_rate(video_number("175.5"))
+}
+
+pub fn video_layout(properties: Vec<Property>) -> u64 {
+    let mode = 0u64
+    let position = 50u64
+    let x = 50u64
+    let y = 50u64
+    let zoom = 100u64
+    let flip = false
+    for p in properties {
+        if p.key == "alignment" && valid(p,p.value) { mode = number(p.value,0.0).to_u64() }
+        if p.key == "alignmentposition" && valid(p,p.value) { position = number(p.value,50.0).to_u64() }
+        if p.key == "alignmentx" && valid(p,p.value) { x = number(p.value,50.0).to_u64() }
+        if p.key == "alignmenty" && valid(p,p.value) { y = number(p.value,50.0).to_u64() }
+        if p.key == "alignmentz" && valid(p,p.value) { zoom = number(p.value,100.0).to_u64() }
+        if p.key == "alignmentfliph" && p.value is .Bool { value } { flip = value }
+    }
+    if mode == 0 && position == 50 && !flip { return 0 }
+    let free = if mode == 4 { (zoom + 1) << 40 } else { 0u64 }
+    mode + position * 256 + x * 65536 + y * 16777216 + free + if flip { 4294967296u64 } else { 0u64 }
+}
+
+test "Video controls retain legacy centered cover and persist the authored alignment wire format" {
+    let props = video_properties(empty_project(),true).properties
+    assert video_layout(props) == 0
+    let selected = Vec.new<Property>()
+    for p in props {
+        let changed = p.clone()
+        if changed.key == "alignment" { changed.value = video_number("3") }
+        if changed.key == "alignmentx" { changed.value = video_number("100") }
+        if changed.key == "alignmentfliph" { changed.value = .Bool { value: true } }
+        selected.push(changed)
+    }
+    assert video_layout(selected) == 3 + 50 * 256 + 100 * 65536 + 50 * 16777216 + 4294967296
+    let free = Vec.new<Property>()
+    for p in props {
+        let changed = p.clone()
+        if changed.key == "alignment" { changed.value = video_number("4") }
+        if changed.key == "alignmentz" { changed.value = video_number("0") }
+        free.push(changed)
+    }
+    assert video_layout(free) == 4 + 50 * 256 + 50 * 65536 + 50 * 16777216 + (1u64 << 40)
+}
+
+pub fn video_settings(properties: Vec<Property>) -> u64 {
+    let volume = 25u64
+    let rgb = 0u64
+    for p in properties {
+        if p.key == "volume" { volume = video_volume(p.value) }
+        if p.key == "schemecolor" && color(p.value) {
+            for component in string(p.value).split(" ") {
+                let channel = try { std.num.parse_f64(component)? } catch { std.Malformed { .. } => 0.0 }
+                rgb = rgb*256+(channel*255.0+0.5).to_u64()
+            }
+        }
+    }
+    rgb*256+volume
+}
+
+// Parse a bounded JSON document even when its file has extra trailing whitespace.
+priv fn read_padded_manifest(handle: u64, limit: u32) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api } {
+    let prefix = feather.win.Api.alloc(0x40,limit.to_u64())
+    let tail = feather.win.Api.alloc(0x40,65536)
+    defer { if prefix != 0 { let _ = feather.win.Api.free(prefix) }; if tail != 0 { let _ = feather.win.Api.free(tail) } }
+    if prefix == 0 || tail == 0 { return "" }
+    let count = feather.win.Word { value: 0 }
+    if feather.source.Native.read(handle,prefix,limit,mut count,0) == 0 || count.value != limit { return "" }
+    let bytes = std.ffi.Ptr.from_raw<u8>(tail)
+    loop {
+        if feather.source.Native.read(handle,tail,65536,mut count,0) == 0 { return "" }
+        if count.value == 0 { break }
+        for i in 0..count.value.to_u64() { if !json_space(bytes.read_at(i)) { return "" } }
+    }
+    let data = std.ffi.Ptr.from_raw<u8>(prefix)
+    let end = limit.to_u64()
+    while end > 0 && json_space(data.read_at(end-1)) { end -= 1 }
+    let text = Vec.new<u8>()
+    for i in 0..end { text.push(data.read_at(i)) }
+    try { std.text.from_utf8(text)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn json_space(byte: u8) -> bool { byte == 32 || byte == 9 || byte == 10 || byte == 13 }
+
+priv fn read_manifest(path: str) -> std.json.Value needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    let source = feather.source.acquire(path)
+    defer feather.source.close(source)
+    if source.handle == 0 { return .Null }
+    let info = feather.source.empty_info()
+    let manifest_limit = 16u32 * 1024 * 1024
+    if feather.source.Native.info(source.handle,mut info) == 0 { return .Null }
+    try {
+        let raw = if info.size_high == 0 && info.size_low <= manifest_limit { std.sys.Fs.read_text(path)? }
+                  else { read_padded_manifest(source.handle,manifest_limit) }
+        let start = if raw.starts_with("﻿") { 3u64 } else { 0u64 }
+        std.json.decode<std.json.Value>(raw[start..raw.len()])?
+    } catch { std.sys.IoError { .. } => .Null, std.Malformed { .. } => .Null, std.json.Bad { .. } => .Null }
+}
+
+priv fn parse_project(path: str, doc: std.json.Value) -> Project needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    let project = empty_project()
+    let root = try { std.path.parent(path)? } catch { std.NotFound { .. } => { return project } }
+    let declared_kind = std.text.ascii_lower_str(string(field(doc,"type")))
+    let entry = string(field(doc,"file")).replace("\\","/")
+    let kind = if declared_kind.is_empty() && safe_entry(entry,"scene") { "scene" } else { declared_kind }
+    if kind != "web" && kind != "scene" && kind != "video" && kind != "application" { return project }
+    if !safe_entry(entry,kind) { return project }
+    project.entry = std.path.join(root,entry)
+    if kind == "scene" && std.text.ascii_lower_str(entry).ends_with(".json") {
+        let stem = entry[0..entry.len()-5]
+        let archive = std.path.join(root,"${stem}.pkg")
+        let packaged = feather.source.acquire(archive)
+        if packaged.handle != 0 { project.entry = archive }
+        else {
+            let loose = feather.source.acquire(project.entry)
+            if loose.handle == 0 { project.entry = std.path.join(root,"scene.pkg") }
+            feather.source.close(loose)
+        }
+        feather.source.close(packaged)
+    }
+    let main = feather.source.acquire(project.entry)
+    defer feather.source.close(main)
+    if main.handle == 0 { project.entry = ""; return project }
+    project.manifest = path.clone()
+    project.kind = kind
+    project.title = label(field(doc,"title"),"")
+    if project.kind == "application" { return project }
+    let metadata = field(doc,"general")
+    if project.kind == "web" && field(metadata,"supportsaudioprocessing") is .Bool { value } { project.web_audio_supported = value }
+    let general = field(metadata,"properties")
+    let has_general = if general is .Object { keys, .. } { keys.len() != 0 } else { false }
+    let schema = if has_general { general } else { field(doc,"properties") }
+    if schema is .Object { keys, values } {
+        let seen = Vec.new<str>()
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if !seen.contains(key) {
+                let raw = values.get(i)
+                let kind = std.text.ascii_lower_str(string(field(raw,"type")))
+                let legacy_text = kind.is_empty() && field(raw,"text") is .Str { .. }
+                if kind == "group" || kind == "groupend" || kind == "title" || kind == "text" || legacy_text {
+                    project.layout.push(Layout { key: key.clone(), kind: if legacy_text { "text" } else { kind }, label: label(field(raw,"text"),key),
+                        condition: string(field(raw,"condition")), order: number(field(raw,"order"),0.0) })
+                    seen.push(key.clone())
+                    continue
+                }
+                let scene_only = kind == "scenetexture" || kind == "usershortcut"
+                if (!scene_only || project.kind == "scene") && (!is_web_media(kind) || project.kind == "web") {
+                    if describe(key,raw,project.kind == "web") is .Some(p) { project.properties.push(p); seen.push(key.clone()); continue }
+                }
+            }
+            project.skipped += 1
+        }
+    }
+    if project.web_audio_supported {
+        let declared = false
+        for property in project.properties { if property.key == "audioprocessing" { declared = true; break } }
+        if !declared {
+            project.properties.push(Property { key: "audioprocessing", label: "Phản ứng với âm thanh", kind: "bool",
+                condition: "", order: -1.0, min: 0.0, max: 1.0, step: 1.0, choices: [], value: .Bool { value: true } })
+        }
+    }
+    if project.kind == "web" { add_web_engine_controls(mut project) }
+    project
+}
+
+priv fn decimal_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 20 { return false }
+    for digit in std.bytes.of_str(id) { if digit < 48 || digit > 57 { return false } }
+    true
+}
+
+pub fn read(path: str) -> Project needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    if std.text.ascii_lower_str(path).ends_with("/index.html") {
+        let item = empty_project()
+        let source = feather.source.acquire(path)
+        defer feather.source.close(source)
+        if source.handle != 0 {
+            item.entry = path.clone(); item.manifest = path.clone(); item.kind = "web"; item.web_audio_supported = true
+            add_web_engine_controls(mut item)
+        }
+        return item
+    }
+    let doc = read_manifest(path)
+    let kind = std.text.ascii_lower_str(string(field(doc,"type")))
+    if kind != "preset" && !(kind.is_empty() && !string(field(doc,"dependency")).is_empty()) {
+        return parse_project(path,doc)
+    }
+    let id = string(field(doc,"dependency"))
+    if id.is_empty() { id = string(field(doc,"preset")) }
+    if !decimal_id(id) { return empty_project() }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => { return empty_project() } }
+    let library = try { std.path.parent(parent)? } catch { std.NotFound { .. } => { return empty_project() } }
+    let candidates = Vec.new<str>()
+    candidates.push(std.path.join(library,"${id}/project.json"))
+    for root in steam_roots() { candidates.push(std.path.join(root,"steamapps/workshop/content/431960/${id}/project.json")) }
+    for candidate in candidates {
+        let base = source(candidate)
+        if base.is_empty() || std.text.ascii_lower_str(base) == std.text.ascii_lower_str(path) { continue }
+        let project = parse_project(base,read_manifest(base))
+        if project.entry.is_empty() || project.kind == "video" || project.kind == "application" { continue }
+        project.title = label(field(doc,"title"),project.title)
+        project.preset = field(doc,"preset")
+        return project
+    }
+    empty_project()
+}
+
+pub fn merge_settings(settings: Vec<Setting>, edits: Vec<Setting>) -> Vec<Setting> {
+    let next = Vec.new<Setting>()
+    for old in settings {
+        let replaced = false
+        for edit in edits {
+            if old.path == edit.path && old.key == edit.key { replaced = true; break }
+        }
+        if !replaced { next.push(old.clone()) }
+    }
+    for edit in edits { next.push(edit.clone()) }
+    next
+}
+
+pub fn commit_settings(settings: Vec<Setting>, edits: Vec<Setting>) -> Vec<Setting> {
+    let next = Vec.new<Setting>()
+    for item in merge_settings(settings,edits) {
+        if !(item.value is .Null) { next.push(item.clone()) }
+    }
+    next
+}
+
+pub fn current(project: Project, settings: Vec<Setting>, path: str) -> Vec<Property> {
+    let result = Vec.new<Property>()
+    for property in project.properties {
+        let p = property.clone()
+        let raw_preset = field(project.preset,p.key)
+        let web_color = project.kind == "web" && p.kind == "color"
+        let preset = if p.kind == "color" && !web_color { color_default(raw_preset) } else { raw_preset }
+        if valid(p,preset) || (web_color && web_color_value(preset)) { p.value = preset }
+        if project.manifest != path && !is_web_media(p.kind) {
+            for saved in settings {
+                if saved.path == project.manifest && saved.key == p.key && valid_saved(p,saved.value) { p.value = saved.value.clone(); break }
+            }
+        }
+        for saved in settings {
+            if saved.path == path && saved.key == p.key && valid_saved(p,saved.value) {
+                p.value = if is_web_media(p.kind) {
+                    .Str { value: web_media_path(p,string(field(saved.value,"webMedia"))) }
+                } else { saved.value.clone() }
+                break
+            }
+        }
+        result.push(p)
+    }
+    result
+}
+
+pub fn payload(properties: Vec<Property>) -> str {
+    let json = std.json.object()
+    for p in properties {
+        let value = std.json.object()
+        value.push("value",p.value)
+        value.push("type",.Str { value: p.kind.clone() })
+        json.push(p.key,value.finish())
+    }
+    std.json.encode(json.finish())
+}
+
+priv fn web_engine_property(kind: str, order: str, label: str, icon: str, value: std.json.Value) -> std.json.Value {
+    let item = std.json.object()
+    item.push("type",.Str { value: kind.clone() })
+    item.push("order",video_number(order))
+    if !label.is_empty() { item.push("text",.Str { value: "ui_browse_properties_${label}" }) }
+    if !icon.is_empty() { item.push("icon",.Str { value: icon.clone() }) }
+    if kind == "slider" {
+        item.push("condition",.Str { value: "wec_e.value" })
+        item.push("min",video_number("0"))
+        item.push("max",video_number("100"))
+    }
+    if !(value is .Null) { item.push("value",value) }
+    item.finish()
+}
+
+priv fn valid_web_engine_value(kind: str, value: std.json.Value) -> bool {
+    if kind == "bool" { return value is .Bool { .. } }
+    if kind == "color" { return web_color_value(value) }
+    if kind == "slider" {
+        let n = number(value,-1.0)
+        return n >= 0.0 && n <= 100.0
+    }
+    false
+}
+
+priv fn web_engine_defaults(divider: bool) -> std.json.Value {
+    let defaults = std.json.object()
+    if divider { defaults.push("_d0",web_engine_property("divider","0","","",.Null)) }
+    defaults.push("alignmentfliph",web_engine_property("bool","-12","alignment_flip_horizontally","fa-exchange",.Bool { value: false }))
+    defaults.push("schemecolor",web_engine_property("color","-20","scheme_color","fa-palette",.Str { value: "0.5 0.5 0.5" }))
+    defaults.push("wec_e",web_engine_property("bool","-8","show_color_options","",.Bool { value: false }))
+    defaults.push("wec_brs",web_engine_property("slider","-7","brightness","fa-sun",video_number("50")))
+    defaults.push("wec_con",web_engine_property("slider","-6","contrast","fa-adjust",video_number("50")))
+    defaults.push("wec_sa",web_engine_property("slider","-5","saturation","fa-tint",video_number("50")))
+    defaults.push("wec_hue",web_engine_property("slider","-4","hue_shift","fa-palette",video_number("50")))
+    defaults.finish()
+}
+
+priv fn add_web_engine_controls(mut project: Project) {
+    let defaults = web_engine_defaults(false)
+    if defaults is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let declared = false
+            for p in project.properties { if p.key == key { declared = true; break } }
+            if declared { continue }
+            if describe(key,values.get(i),true) is .Some(p) {
+                p.webBuiltin = true
+                p.label = if key == "schemecolor" { "Màu chủ đề" }
+                    else if key == "alignmentfliph" { "Lật ngang" }
+                    else if key == "wec_e" { "Chỉnh màu" }
+                    else if key == "wec_brs" { "Độ sáng" }
+                    else if key == "wec_con" { "Độ tương phản" }
+                    else if key == "wec_sa" { "Độ bão hòa" }
+                    else { "Sắc độ" }
+                project.properties.push(p)
+            }
+        }
+    }
+}
+
+priv fn web_engine_properties(properties: Vec<Property>, preset: std.json.Value) -> std.json.Value {
+    let authored = false
+    for p in properties { if !p.webBuiltin && p.key != "audioprocessing" { authored = true; break } }
+    let result = std.json.object()
+    if web_engine_defaults(authored) is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let raw = values.get(i)
+            let kind = string(field(raw,"type"))
+            let saved = field(preset,key)
+            let replacement = if valid_web_engine_value(kind,saved) { saved } else { field(raw,"value") }
+            let label = field(raw,"text")
+            for p in properties {
+                if p.key != key { continue }
+                if p.kind == kind && valid_web_engine_value(kind,p.value) || kind == "divider" { replacement = p.value.clone() }
+                if !p.webBuiltin && p.label != p.key { label = .Str { value: p.label.clone() } }
+                break
+            }
+            let item = std.json.object()
+            if raw is .Object { keys: fields, values: attributes } {
+                for j in 0..fields.len() {
+                    let name = fields.get(j)
+                    if name != "text" && name != "value" { item.push(name,attributes.get(j)) }
+                }
+            }
+            if !(label is .Null) { item.push("text",label) }
+            if !(replacement is .Null) { item.push("value",replacement) }
+            result.push(key,item.finish())
+        }
+    }
+    result.finish()
+}
+
+pub fn web_payload(properties: Vec<Property>, preset: std.json.Value) -> str {
+    let json = std.json.object()
+    let engine = web_engine_properties(properties,preset)
+    if engine is .Object { keys, values } {
+        for i in 0..keys.len() { json.push(keys.get(i),values.get(i)) }
+    }
+    for p in properties {
+        if !(field(engine,p.key) is .Null) { continue }
+        let value = std.json.object()
+        value.push("value",p.value)
+        value.push("type",.Str { value: p.kind.clone() })
+        if is_web_media(p.kind) {
+            value.push("mode",.Str { value: p.mode.clone() })
+            value.push("fileType",.Str { value: p.fileType.clone() })
+        }
+        json.push(p.key,value.finish())
+    }
+    std.json.encode(json.finish())
+}
+
+pub fn source(folder: str) -> str needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    if folder.len() < 3 || folder.len() > 16000 || folder.byte(1) != 58 ||
+        (folder.byte(2) != 47 && folder.byte(2) != 92) { return "" }
+    for b in std.bytes.of_str(folder) { if b == 0 { return "" } }
+    let selected = folder.replace("\\","/")
+    let path = if is_web(selected) { selected.clone() } else {
+        let project = std.path.join(selected,"project.json")
+        if try { std.sys.Fs.exists(project)? } catch { std.sys.IoError { .. } => false } { project }
+        else { std.path.join(selected,"index.html") }
+    }
+    let lease = feather.source.acquire(path)
+    defer feather.source.close(lease)
+    if lease.handle == 0 { "" } else { lease.path.clone() }
+}
+
+priv fn lines(path: str) -> Vec<str> needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    let file = feather.source.acquire(path)
+    defer feather.source.close(file)
+    if file.handle == 0 { return [] }
+    let info = feather.source.empty_info()
+    if feather.source.Native.info(file.handle,mut info) == 0 || info.size_high != 0 || info.size_low > 524288 { return [] }
+    try { std.sys.Fs.read_text(path)?.split("\n") } catch { std.sys.IoError { .. } => [], std.Malformed { .. } => [] }
+}
+
+priv fn steam_roots() -> Vec<str> needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    let roots = Vec.new<str>()
+    let buffer = feather.win.Api.alloc(0x40,65536)
+    if buffer == 0 { return roots }
+    defer { let _ = feather.win.Api.free(buffer) }
+    let key = feather.win.wide("Software\\Valve\\Steam")
+    let value = feather.win.wide("SteamPath")
+    let bytes = feather.win.Word { value: 65536 }
+    let rc = feather.win.Api.registry(0xffffffff80000001,key,value,2,0,buffer,mut bytes)
+    let _ = feather.win.Api.free(key); let _ = feather.win.Api.free(value)
+    if rc != 0 {
+        let variable = feather.win.wide("ProgramFiles(x86)")
+        let count = feather.win.Api.environment(variable,buffer,32768)
+        let _ = feather.win.Api.free(variable)
+        if count == 0 || count >= 32768 { return roots }
+    }
+    let base = feather.win.text(buffer).replace("\\","/")
+    let base = if rc == 0 { base.clone() } else { std.path.join(base,"Steam") }
+    roots.push(base.clone())
+    for line in lines(std.path.join(base,"steamapps/libraryfolders.vdf")) {
+        let fields = line.split("\"")
+        if fields.len() == 5 && fields[1] == "path" && roots.len() < 16 {
+            let root = fields[3].replace("\\\\","/").replace("\\","/")
+            if !roots.contains(root) { roots.push(root) }
+        }
+    }
+    roots
+}
+
+pub fn discover() -> Vec<Found> needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api } {
+    let result = Vec.new<Found>()
+    let seen = Vec.new<str>()
+    for root in steam_roots() {
+        for relative in ["steamapps/workshop/content/431960","steamapps/common/wallpaper_engine/projects/myprojects","steamapps/common/wallpaper_engine/projects/defaultprojects"] {
+            let location = std.path.join(root,relative)
+            let entries = try { std.sys.Fs.list(location)? } catch { std.sys.IoError { .. } => [] }
+            for item in entries {
+                if result.len() >= 512 { return result }
+                let path = std.path.join(std.path.join(location,item.name),"project.json")
+                let canonical = source(path)
+                if canonical.is_empty() { continue }
+                let identity = std.text.lower(canonical)
+                if seen.contains(identity) { continue }
+                seen.push(identity)
+                let project = read(canonical)
+                if !project.entry.is_empty() { result.push(Found { path: canonical, title: if project.title.is_empty() { item.name.clone() } else { project.title.clone() }, kind: project.kind.clone() }) }
+            }
+        }
+    }
+    result
+}
+
+pub fn publish(view: u64, mutex: u64, payload: str) -> bool needs { std.Unsafe, feather.ipc.Api, feather.process.Api } {
+    if payload.len() > settings_capacity() { return false }
+    let wait = feather.ipc.Api.wait(mutex,0)
+    if wait == 0x80 { let _ = feather.process.Api.release_mutex(mutex); return false }
+    if wait != 0 { return false }
+    defer { let _ = feather.process.Api.release_mutex(mutex) }
+    write_settings(view,payload)
+    feather.win.put(view,61,feather.win.get(view,61)+1)
+    true
+}
+
+// The validator reads its separate mapping once, after the controller has
+// filled it and before the controller releases the handle on validator exit.
+pub fn write_settings(view: u64, payload: str) needs { std.Unsafe } {
+    let bytes = std.ffi.MutPtr.from_raw<u8>(view+4096)
+    for i in 0..payload.len() { bytes.add(i).write(payload.byte(i)) }
+    feather.win.put(view,63,payload.len())
+}
+
+test "Web media properties keep type metadata and start without access to authored paths" {
+    let raw = std.json.object()
+    raw.push("type",.Str { value: "directory" })
+    raw.push("mode",.Str { value: "fetchall" })
+    raw.push("fileType",.Str { value: "video" })
+    raw.push("value",.Str { value: "C:/Pictures" })
+    if describe("album",raw.finish(),true) is .Some(p) {
+        assert p.mode == "fetchall" && p.fileType == "video" && string(p.value).is_empty()
+        assert !valid(p,.Str { value: "C:/Pictures" })
+        assert web_media_path(p,"C:/Pictures/") == "C:/Pictures"
+        assert web_media_path(p,"C:/Pictures/../Private").is_empty()
+    } else { assert false }
+}
+
+
+test "Web sends authored color strings unchanged and Scene normalizes CSS hex" {
+    let data = std.json.object()
+    data.push("type",.Str { value: "color" })
+    data.push("value",.Str { value: "#00000" })
+    let raw = data.finish()
+    if describe("accent",raw,true) is .Some(p) {
+        assert string(p.value) == "#00000"
+        assert !valid(p,p.value)
+    } else { assert false }
+    assert !describe("accent",raw,false).is_some()
+}
+
+test "Web callback includes Wallpaper Engine defaults and a divider for authored properties" {
+    let empty = web_engine_properties([], .Null)
+    assert field(empty,"_d0") is .Null
+    assert string(field(field(empty,"schemecolor"),"value")) == "0.5 0.5 0.5"
+    assert field(field(empty,"alignmentfliph"),"value") is .Bool { value: false }
+    assert field(field(empty,"wec_e"),"value") is .Bool { value: false }
+    for key in ["wec_brs","wec_con","wec_hue","wec_sa"] {
+        let item = field(empty,key)
+        assert number(field(item,"value"),-1.0) == 50.0
+        assert string(field(item,"condition")) == "wec_e.value"
+    }
+    let schema = std.json.object()
+    schema.push("type",.Str { value: "color" })
+    schema.push("value",.Str { value: "0.1 0.2 0.3" })
+    let preset = std.json.object()
+    preset.push("wec_brs",video_number("24"))
+    preset.push("wec_con",video_number("120"))
+    if describe("schemecolor",schema.finish(),true) is .Some(p) {
+        let engine = web_engine_properties([p],preset.finish())
+        assert string(field(field(engine,"_d0"),"type")) == "divider"
+        assert field(field(engine,"_d0"),"value") is .Null
+        assert string(field(field(engine,"schemecolor"),"value")) == "0.1 0.2 0.3"
+        assert number(field(field(engine,"wec_brs"),"value"),-1.0) == 24.0
+        assert number(field(field(engine,"wec_con"),"value"),-1.0) == 50.0
+    } else { assert false }
+}

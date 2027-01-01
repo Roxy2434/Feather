@@ -1,0 +1,93 @@
+namespace bloodvp.win
+
+// Windows x64 only. Raw scalar address parameters below represent nullable Win32
+// handles/pointers; pointer-bearing structs and out parameters are passed by address.
+
+@repr(C) @derive(Copy)
+pub struct WindowClass {
+    size: u32, style: u32, proc: u64, cls_extra: i32, win_extra: i32,
+    instance: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: u64, small_icon: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64, message: u32, wparam: u64, lparam: i64, time: u32, x: i32, y: i32, private_data: u32 }
+
+pub extern service Api {
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(addr: u64) -> u64 = "LocalFree"
+    fn command_line() -> u64 = "GetCommandLineW"
+    fn argv(line: u64, mut count: bloodvp.com.Word) -> u64 = "CommandLineToArgvW"
+    fn create_thread(attrs: u64, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, data: u64, flags: u32, tid: u64) -> u64 = "CreateThread"
+    fn wait(handle: u64, timeout: u32) -> u32 = "WaitForSingleObject"
+    fn thread_exit(handle: u64, mut result: bloodvp.com.Word) -> i32 = "GetExitCodeThread"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn thread() -> u32 = "GetCurrentThreadId"
+    fn last_error() -> u32 = "GetLastError"
+    fn exit_process(code: u32) = "ExitProcess"
+    fn utf16(cp: u32, flags: u32, bytes: std.ffi.CStr, len: i32, out: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn unregister(name: u64, instance: u64) -> i32 = "UnregisterClassW"
+    fn register(cls: WindowClass) -> u16 = "RegisterClassExW"
+    fn create(ex: u32, class_name: u64, title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, params: u64) -> u64 = "CreateWindowExW"
+    fn default_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW"
+    fn quit(code: i32) = "PostQuitMessage"
+    fn post(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW"
+    fn send(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageW"
+    fn get(mut msg: Msg, hwnd: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn peek(mut msg: Msg, hwnd: u64, low: u32, high: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn user_data(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_user_data(hwnd: u64, index: i32, data: u64) -> u64 = "SetWindowLongPtrW"
+    fn set_timer(hwnd: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn show(hwnd: u64, command: i32) -> i32 = "ShowWindow"
+    fn qpc(mut t: bloodvp.com.Time) -> i32 = "QueryPerformanceCounter"
+    fn qpf(mut t: bloodvp.com.Time) -> i32 = "QueryPerformanceFrequency"
+    fn tick() -> u64 = "GetTickCount64"
+    fn wait_many(count: u32, @ptr handles: [u64], all: i32, timeout: u32) -> u32 = "WaitForMultipleObjects"
+    fn wait_ui(count: u32, @ptr handles: [u64], timeout: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    fn translate(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch(msg: Msg) -> i64 = "DispatchMessageW"
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow"
+    @c_symbol("bloodvp_window_proc")
+    fn callback() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+@c_fn("bloodvp_window_proc")
+pub fn window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { Api } { Api.default_proc(hwnd, msg, wp, lp) }
+}
+
+pub fn hidden_window() -> u64 needs { Api } { new_window(false) }
+
+pub fn new_window(preview: bool) -> u64 needs { Api } {
+    if std.mem.size_of<WindowClass>() != 80 || std.mem.align_of<WindowClass>() != 8 { return 0 }
+    let addr = Api.alloc(0, 160)
+    if addr == 0 { return 0 }
+    defer { let _ = Api.free(addr) }
+    if Api.utf16(65001, 8, c"BloodVP", -1, addr, 16) == 0 { return 0 }
+    let title = addr + 32
+    let label = if preview { c"BloodVP | Space: pause | O: open | Esc: stop" } else { c"BloodVP" }
+    if Api.utf16(65001, 8, label, -1, title, 64) == 0 { return 0 }
+    let inst = Api.module(0)
+    if inst == 0 { return 0 }
+    let cls = WindowClass {
+        size: 80, style: 0, proc: std.ffi.CFn.raw(Api.callback()), cls_extra: 0, win_extra: 0,
+        instance: inst, icon: 0, cursor: 0, brush: 0, menu: 0, name: addr, small_icon: 0
+    }
+    let atom = Api.register(cls)
+    if atom == 0 { return 0 }
+    if preview {
+        Api.create(0, atom.to_u64(), title, 0x00ca0000, -2147483648, -2147483648, 976, 579, 0, 0, inst, 0)
+    } else {
+        Api.create(0x08000080, atom.to_u64(), title, 0x80000000, 0, 0, 640, 360, 0, 0, inst, 0)
+    }
+}
+
+pub fn unregister() needs { Api } {
+    let addr = Api.alloc(0, 32)
+    if addr == 0 { return }
+    defer { let _ = Api.free(addr) }
+    if Api.utf16(65001, 8, c"BloodVP", -1, addr, 16) != 0 {
+        let _ = Api.unregister(addr, Api.module(0))
+    }
+}

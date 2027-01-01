@@ -1,0 +1,125 @@
+namespace bloodvp.matroska
+
+@derive(Copy)
+priv struct Vint { value: u64, width: u64 }
+
+// IDs retain the marker bit. Sizes remove it and reject unknown length here.
+priv fn vint(data: u64, at: u64, end: u64, id: bool) -> Vint needs { std.Unsafe } {
+    let missing = Vint { value: 0, width: 0 }
+    if at >= end { return missing }
+    let bytes = std.ffi.Ptr.from_raw<u8>(data)
+    let first = bytes.read_at(at).to_u64()
+    let mask = 128u64
+    let width = 1u64
+    while mask != 0 && (first & mask) == 0 { mask >>= 1; width += 1 }
+    if mask == 0 || width > end-at || (id && width > 4) { return missing }
+    let value = if id { first } else { first & (mask-1) }
+    for i in 1..width { value = (value << 8) | bytes.read_at(at+i).to_u64() }
+    if !id && value == (1u64 << (7*width))-1 { return missing }
+    Vint { value, width }
+}
+
+priv fn header_matches(data: u64, len: u64, expected: str) -> bool needs { std.Unsafe } {
+    let id = vint(data,0,len,true)
+    if id.value != 0x1a45dfa3 { return false }
+    let size = vint(data,id.width,len,false)
+    let cursor = id.width+size.width
+    if size.width == 0 || size.value > len-cursor { return false }
+    let end = cursor+size.value
+    let found = false
+    while cursor < end {
+        let field = vint(data,cursor,end,true)
+        if field.width == 0 { return false }
+        cursor += field.width
+        let length = vint(data,cursor,end,false)
+        cursor += length.width
+        if length.width == 0 || length.value > end-cursor { return false }
+        if field.value == 0x4282 {
+            if found || length.value != expected.len() { return false }
+            let bytes = std.ffi.Ptr.from_raw<u8>(data+cursor)
+            for i in 0..expected.len() { if bytes.read_at(i) != expected.byte(i) { return false } }
+            found = true
+        }
+        cursor += length.value
+    }
+    found
+}
+
+pub fn file_matches(path: u64, expected: str) -> bool needs { std.Unsafe, bloodvp.packet.Io } {
+    let file = bloodvp.packet.Io.file_open(path,0x80000000,1,0,3,0x08000080,0)
+    if file == 0 || file == 0xffffffffffffffff { return false }
+    defer { let _ = bloodvp.packet.Io.handle_close(file) }
+    let size = bloodvp.com.Time { value: 0 }
+    if bloodvp.packet.Io.file_size(file,mut size) == 0 || size.value < 7 { return false }
+    let bytes = if size.value < 4096 { size.value.to_u32() } else { 4096u32 }
+    let data = bloodvp.packet.Io.alloc(0,bytes.to_u64())
+    if data == 0 { return false }
+    defer { let _ = bloodvp.packet.Io.free(data) }
+    bloodvp.packet.read_at(file,size.value.to_u64(),0,data,bytes) && header_matches(data,bytes.to_u64(),expected)
+}
+
+pub fn supported_size(shape: u64) -> bool {
+    let width = shape >> 32
+    let height = shape & 0xffffffff
+    width >= 2 && height >= 2 && width <= 7680 && height <= 4320 && (width & 1) == 0 && (height & 1) == 0
+}
+
+pub fn h264_color(ty: u64, mut bits: bloodvp.com.Word) -> bool needs { std.Unsafe, bloodvp.packet.Io, bloodvp.com.Call } {
+    if !supported_size(bloodvp.demux.dim(ty)) { return false }
+    let scratch = bloodvp.packet.empty()
+    defer bloodvp.packet.close(scratch)
+    let tagged = bloodvp.com.Word { value: 0 }
+    if !bloodvp.packet.load_avc_prefix(ty,mut scratch,mut bits,mut tagged) { return false }
+    let transfer = bloodvp.core_present.transfer_key()
+    // The Windows Matroska source can return gamma 2.2 for explicit BT.709 AVC.
+    // Take the exception only when every SPS explicitly declares BT.709.
+    if tagged.value == 1 && bloodvp.demux.word(ty,transfer) == 4 {
+        if bloodvp.com.Call.set_word(bloodvp.com.slot(ty,21),ty,transfer,5) < 0 { return false }
+    }
+    bloodvp.core_present.color(ty) != 0xffffffff
+}
+
+pub fn first_packet(reader: u64, ty: u64, format: u32, mut timestamp: bloodvp.com.Time, mut color: bloodvp.com.Word) -> bool needs { std.Unsafe, bloodvp.com.Call, bloodvp.core.Native } {
+    for _ in 0..32u64 {
+        let flags = bloodvp.com.Word { value: 0 }
+        let sample = bloodvp.com.Out { value: 0 }
+        let hr = bloodvp.demux.read(reader,mut flags,mut timestamp,mut sample)
+        defer bloodvp.com.release(sample.value)
+        if hr < 0 || (flags.value & 0x35) != 0 { return false }
+        if sample.value != 0 {
+            let duration = bloodvp.com.Time { value: 0 }
+            let clean = bloodvp.demux.word(sample.value,bloodvp.com.guid(0x9cdf01d8,0xa0f0,0x43ba,0xb077eaa06cbd728a))
+            if clean != 1 || timestamp.value < 0 || !packet_fits(sample.value) ||
+               bloodvp.demux.duration(sample.value,mut duration) < 0 || duration.value <= 0 { return false }
+            if format != bloodvp.demux.WEBM { return bloodvp.demux.annex_b(sample.value) }
+            color.value = bloodvp.vp9.sample_color(sample.value,bloodvp.demux.dim(ty),true)
+            return color.value == 20 || color.value == 36
+        }
+        if (flags.value & 2) != 0 { return false }
+    }
+    false
+}
+
+pub fn packet_fits(sample: u64) -> bool needs { std.Unsafe, bloodvp.com.Call } {
+    let size = bloodvp.com.Word { value: 0 }
+    bloodvp.com.Call.subresource(bloodvp.com.slot(sample,45),sample,mut size) >= 0 &&
+    size.value != 0 && size.value <= bloodvp.packet.MAX_PACKET
+}
+
+test "Matroska header distinguishes bounded Matroska from WebM and truncated input" {
+    provide { std.Unsafe } { provide { bloodvp.packet.Io } {
+        let bytes = [0x1au8,0x45u8,0xdfu8,0xa3u8,0x8bu8,0x42u8,0x82u8,0x88u8,109u8,97u8,116u8,114u8,111u8,115u8,107u8,97u8]
+        let data = bloodvp.packet.Io.alloc(0,bytes.len())
+        assert data != 0
+        defer { let _ = bloodvp.packet.Io.free(data) }
+        let target = std.ffi.MutPtr.from_raw<u8>(data)
+        for i in 0..bytes.len() { target.write_at(i,bytes[i]) }
+        assert header_matches(data,bytes.len(),"matroska")
+        assert !header_matches(data,bytes.len(),"webm")
+        assert !header_matches(data,bytes.len()-1,"matroska")
+        target.write_at(8,119)
+        assert !header_matches(data,bytes.len(),"matroska")
+        target.write_at(4,0xff)
+        assert !header_matches(data,bytes.len(),"matroska")
+    } }
+}

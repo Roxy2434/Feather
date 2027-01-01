@@ -1,0 +1,213 @@
+namespace feather.blood_web
+
+pub extern service Native {
+    fn open_mapping(access: u32, inherit: i32, name: u64) -> u64 = "OpenFileMappingW"
+    fn open_mutex(access: u32, inherit: i32, name: u64) -> u64 = "OpenMutexW"
+    fn find(cls: u64, name: u64) -> u64 = "FindWindowW"
+    fn child(parent: u64, after: u64, cls: u64, name: u64) -> u64 = "FindWindowExW"
+    fn send(hwnd: u64, message: u32, wp: u64, lp: i64, flags: u32, timeout: u32, mut result: feather.win.Out) -> u64 = "SendMessageTimeoutW"
+    fn set_parent(hwnd: u64, parent: u64) -> u64 = "SetParent"
+    fn parent(hwnd: u64) -> u64 = "GetParent"
+    fn style(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW"
+    fn place(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn metric(index: i32) -> i32 = "GetSystemMetrics"
+}
+
+pub fn configure(ctx: u64) -> i32 needs { std.Unsafe, feather.win.Api, feather.web.Api } {
+    let web = feather.win.get(ctx,3)
+    let iid = feather.win.Api.alloc(0x40,16)
+    if iid == 0 { feather.win.put(ctx,7,5); return -2147024882 }
+    defer { let _ = feather.win.Api.free(iid) }
+    feather.win.put(iid,0,0x416d3b92a0d6df20)
+    feather.win.put(iid,1,0x5778729c7a430caa)
+    let version = feather.win.Out { value: 0 }
+    let rc = feather.web.Api.query(feather.win.slot(web,0),web,iid,mut version)
+    if rc < 0 || version.value == 0 { feather.win.put(ctx,7,5); return rc }
+    defer feather.web.release(version.value)
+    let host = feather.win.wide("wallpaper.feather.invalid")
+    defer { let _ = feather.win.Api.free(host) }
+    rc = feather.web.Api.map_host(feather.win.slot(version.value,71),version.value,host,feather.win.get(ctx,15),0)
+    if rc < 0 { feather.win.put(ctx,7,6); return rc }
+    for kind in 3u64..5u64 {
+        let cb = feather.web.handler(ctx,kind)
+        let token = feather.win.Out { value: 0 }
+        rc = if cb == 0 { -2147024882 } else { feather.web.Api.event(feather.win.slot(web,if kind == 3 { 7 } else { 15 }),web,cb,mut token) }
+        feather.web.release(cb)
+        if rc < 0 { feather.win.put(ctx,7,7); return rc }
+    }
+    let ctrl = feather.win.get(ctx,2)
+    feather.web.resize(ctx)
+    let _ = feather.web.Api.boolean(feather.win.slot(ctrl,4),ctrl,1)
+    rc = feather.web.Api.string(feather.win.slot(web,5),web,feather.win.get(ctx,5))
+    if rc < 0 { feather.win.put(ctx,7,8) }
+    rc
+}
+
+pub fn script_result(ctx: u64, hr: i32, value: u64) needs { std.Unsafe, feather.win.Api } {
+    let result = if hr < 0 || value == 0 { "null" } else { feather.win.text(value) }
+    if result.starts_with("{") {
+        feather.win.put(ctx,18,1)
+        if feather.win.get(ctx,19) != 0 { feather.win.log("blood-web callback ${result}") }
+    } else { feather.win.put(ctx,18,2) }
+}
+
+pub fn open(base: str, suffix: str, kind: u32) -> u64 needs { feather.win.Api, feather.process.Api, Native } {
+    let name = feather.win.wide("${base}${suffix}")
+    defer { let _ = feather.win.Api.free(name) }
+    if kind == 0 { Native.open_mapping(2,0,name) }
+    else if kind == 1 { Native.open_mutex(0x100001,0,name) }
+    else { feather.process.Api.open_event(0x100002,0,name) }
+}
+
+pub fn attach(hwnd: u64, status: u64) -> bool needs { std.Unsafe, feather.win.Api, Native } {
+    let prog_name = feather.win.wide("Progman")
+    let icon_name = feather.win.wide("SHELLDLL_DefView")
+    let worker_name = feather.win.wide("WorkerW")
+    defer { let _ = feather.win.Api.free(prog_name); let _ = feather.win.Api.free(icon_name); let _ = feather.win.Api.free(worker_name) }
+    let prog = Native.find(prog_name,0)
+    if prog == 0 { return false }
+    let result = feather.win.Out { value: 0 }
+    let _ = Native.send(prog,0x052c,0x0d,1,2,1000,mut result)
+    let icon = Native.child(prog,0,icon_name,0)
+    let parent = prog
+    let icon_host = prog
+    let after = icon
+    if icon == 0 {
+        parent = 0; after = 1
+        let cursor = Native.child(0,0,0,0)
+        while cursor != 0 {
+            icon = Native.child(cursor,0,icon_name,0)
+            if icon != 0 { icon_host = cursor; parent = Native.child(0,cursor,worker_name,0); break }
+            cursor = Native.child(0,cursor,0,0)
+        }
+    }
+    if parent == 0 { return false }
+    let _ = Native.style(hwnd,-16,0x46000000)
+    let _ = Native.set_parent(hwnd,parent)
+    if Native.parent(hwnd) != parent { return false }
+    let w = Native.metric(0); let h = Native.metric(1)
+    if w <= 0 || h <= 0 || Native.place(hwnd,after,0,0,w,h,0x50) == 0 { return false }
+    feather.win.put(status,0,1); feather.win.put(status,17,3)
+    feather.win.put(status,5,w.to_u64()); feather.win.put(status,6,h.to_u64())
+    feather.win.put(status,7,hwnd); feather.win.put(status,8,parent); feather.win.put(status,9,icon); feather.win.put(status,46,icon_host)
+    true
+}
+
+priv fn update(ctx: u64, payload: str, hold: bool) -> bool needs { std.Unsafe, feather.win.Api, feather.web.Api } {
+    let web = feather.win.get(ctx,3)
+    let script = "(()=>{const l=window.wallpaperPropertyListener;const p=${payload};"
+    script.push("if(p){if(Object.values(p).some(x=>(x.type==='file'||x.type==='directory')&&x.value))return false;")
+    script.push("if(!window.__bwProperties){try{l?.applyGeneralProperties?.({fps:15,language:'en-us'});}catch(_){}}")
+    script.push("const old=window.__bwProperties||{};const delta=Object.fromEntries(Object.entries(p).filter(([k,v])=>JSON.stringify(old[k])!==JSON.stringify(v)));")
+    script.push("const n=k=>{const v=p[k]?.value;return typeof v==='number'&&v>=0&&v<=100?v:50;};")
+    script.push("const c=n('wec_con'),b=n('wec_brs'),s=n('wec_sa'),h=n('wec_hue');")
+    script.push("const css=[];if(p.alignmentfliph?.value===true)css.push('scale:-1 1!important');")
+    script.push("if(p.wec_e?.value===true&&(c!==50||b!==50||s!==50||h!==50))css.push('filter:contrast('+c/50+') brightness('+b/50+') saturate('+s/50+') hue-rotate('+((h-50)*3.6)+'deg)!important');")
+    script.push("const previous=window.__bwDisplayStyle;const style=document.createElement('style');style.textContent=':root{'+css.join(';')+'}';previous?.remove();document.documentElement.append(style);")
+    script.push("try{if(Object.keys(delta).length)l?.applyUserProperties?.(delta);}catch(error){style.remove();if(previous)document.documentElement.append(previous);throw error;}")
+    script.push("window.__bwDisplayStyle=style;window.__bwProperties=p;}")
+    script.push("const hold=${hold};if(hold!==!!window.__bwHold){l?.setPaused?.(hold);if(hold){")
+    script.push("const a=document.getAnimations().filter(x=>x.playState==='running');for(const x of a)x.pause();")
+    script.push("const m=[...document.querySelectorAll('audio,video')].filter(x=>!x.paused);for(const x of m)x.pause();")
+    script.push("window.__bwResume=()=>{for(const x of a)x.play();for(const x of m)x.play().catch(()=>{});};")
+    script.push("}else{window.__bwResume?.();delete window.__bwResume;}window.__bwHold=hold;}")
+    script.push("return {title:document.title,filter:getComputedStyle(document.documentElement).filter,scale:getComputedStyle(document.documentElement).scale};})()")
+    let text = feather.win.wide(script)
+    defer { let _ = feather.win.Api.free(text) }
+    let cb = feather.web.handler(ctx,5)
+    if text == 0 || cb == 0 { feather.web.release(cb); return false }
+    defer feather.web.release(cb)
+    feather.web.Api.execute(feather.win.slot(web,29),web,text,cb) >= 0
+}
+
+pub fn run(args: Vec<str>) -> u32 needs { std.Unsafe, feather.win.Api, feather.process.Api, feather.ipc.Api, feather.web.Api, Native } {
+    if args.len() < 6 || args[1] != "desktop" { return 11 }
+    let base = args[4]
+    let handles = [open(base,".status",0),open(base,".frame",1),open(base,".stop",2),open(base,".pause",2),open(base,".ready",2),open(base,".paused",2)]
+    defer { for i in 0..6u64 { if handles[i] != 0 { let _ = feather.win.Api.close(handles[i]) } } }
+    for i in 0..6u64 { if handles[i] == 0 { return 81 } }
+    let status = feather.process.Api.map(handles[0],2,0,0,feather.wallpaper.settings_mapping_size().to_u64())
+    if status == 0 { return 81 }
+    defer { let _ = feather.process.Api.unmap(status) }
+    let ctx = feather.win.Api.alloc(0x40,160)
+    if ctx == 0 { return 81 }
+    defer { let _ = feather.win.Api.free(ctx) }
+    let dll = feather.win.wide(std.path.join(feather.win.exe_dir(),"WebView2Loader.dll"))
+    defer { let _ = feather.win.Api.free(dll) }
+    let loader = feather.win.Api.load(dll)
+    if loader == 0 { return 91 }
+    defer { let _ = feather.win.Api.unload(loader) }
+    let root = feather.win.wide(args[2].replace("/","\\"))
+    let profile = feather.win.wide(args[5].replace("/","\\"))
+    let relative = feather.web.file_url(args[3])
+    if relative.len() <= 8 { return 11 }
+    let url = feather.win.wide("https://wallpaper.feather.invalid/${relative[8..relative.len()]}")
+    defer { let _ = feather.win.Api.free(root); let _ = feather.win.Api.free(profile); let _ = feather.win.Api.free(url) }
+    if root == 0 || profile == 0 || url == 0 { return 81 }
+    if feather.win.Api.co_init(0,2) < 0 { return 91 }
+    defer feather.win.Api.co_exit()
+    let hwnd = feather.win.create_window(false)
+    if hwnd == 0 { return 92 }
+    defer { let _ = feather.win.Api.destroy(hwnd) }
+    if !attach(hwnd,status) { return 92 }
+    feather.win.put(ctx,0,hwnd); feather.win.put(ctx,5,url); feather.win.put(ctx,15,root)
+    if args.contains("--test") { feather.win.put(ctx,19,1) }
+    defer {
+        feather.win.put(ctx,6,1)
+        let ctrl = feather.win.get(ctx,2)
+        if ctrl != 0 { let _ = feather.web.Api.simple(feather.win.slot(ctrl,24),ctrl) }
+        feather.web.release(feather.win.get(ctx,3)); feather.web.release(ctrl); feather.web.release(feather.win.get(ctx,1))
+    }
+    let create = feather.win.Api.proc(loader,c"CreateCoreWebView2EnvironmentWithOptions")
+    let cb = feather.web.handler(ctx,0)
+    let hr = if create == 0 || cb == 0 { -2147467259 } else { feather.web.Api.environment(create,0,profile,0,cb) }
+    feather.web.release(cb)
+    if hr < 0 { return 91 }
+    if feather.process.Api.timer(hwnd,1,35,0) == 0 { return 92 }
+    let current = 0u64; let sent = 0u64; let paused = false; let pending_pause = false; let pending = false
+    let msg = feather.win.msg()
+    while feather.win.Api.get(mut msg,0,0,0) > 0 {
+        if feather.win.get(ctx,7) != 0 { return 94 }
+        if msg.message == 0x8001 || feather.ipc.Api.wait(handles[2],0) == 0 { return 0 }
+        if msg.message == 0x8002 { feather.web.resize(ctx) }
+        if msg.message != 0x113 || msg.hwnd != hwnd {
+            let _ = feather.win.Api.translate(msg); let _ = feather.win.Api.dispatch(msg); continue
+        }
+        feather.win.put(status,28,feather.win.Api.tick())
+        if feather.win.get(ctx,16) == 0 { continue }
+        if pending {
+            let result = feather.win.get(ctx,18)
+            if result == 0 { continue }
+            feather.win.put(ctx,18,0); pending = false
+            if result != 1 {
+                if current == 0 { return 94 }
+                current = sent
+                feather.win.put(status,64,sent)
+            } else {
+                current = sent; paused = pending_pause
+                feather.win.put(status,62,sent); feather.win.put(status,64,0)
+                if paused { let _ = feather.ipc.Api.signal(handles[5]) } else { let _ = feather.process.Api.reset(handles[5]) }
+                let _ = feather.ipc.Api.signal(handles[4])
+            }
+        }
+        let hold = feather.ipc.Api.wait(handles[3],0) == 0
+        let wait = feather.ipc.Api.wait(handles[1],0)
+        if wait == 0x80 { let _ = feather.process.Api.release_mutex(handles[1]); return 95 }
+        if wait != 0 { continue }
+        let revision = feather.win.get(status,61)
+        if revision == 0 || (revision == current && hold == paused) { let _ = feather.process.Api.release_mutex(handles[1]); continue }
+        let payload = "null"
+        if revision != current {
+            let size = feather.win.get(status,63)
+            if size == 0 || size > feather.wallpaper.settings_capacity() { let _ = feather.process.Api.release_mutex(handles[1]); return 95 }
+            let ptr = std.ffi.Ptr.from_raw<u8>(status+4096)
+            let bytes = Vec.new<u8>()
+            for i in 0..size { bytes.push(ptr.read_at(i)) }
+            payload = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+        }
+        let _ = feather.process.Api.release_mutex(handles[1])
+        if payload.is_empty() || !update(ctx,payload,hold) { return 94 }
+        sent = revision; pending_pause = hold; pending = true
+    }
+    0
+}

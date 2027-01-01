@@ -1,0 +1,151 @@
+namespace bloodvp.demux
+
+pub const VIDEO: u32 = 0xfffffffc
+pub const MP4: u32 = 0
+pub const MKV: u32 = 1
+pub const WEBM: u32 = 2
+
+pub fn subtype() -> bloodvp.com.Guid { bloodvp.com.guid(0xf7e34c9a, 0x42e8, 0x4714, 0xb74bcb29d72c35e5) }
+pub fn video() -> bloodvp.com.Guid { bloodvp.com.guid(0x73646976, 0, 0x0010, 0x800000aa00389b71) }
+pub fn h264() -> bloodvp.com.Guid { bloodvp.com.guid(0x34363248, 0, 0x0010, 0x800000aa00389b71) }
+pub fn vp9() -> bloodvp.com.Guid { bloodvp.com.guid(0x30395056, 0, 0x0010, 0x800000aa00389b71) }
+pub fn nv12() -> bloodvp.com.Guid { bloodvp.com.guid(0x3231564e, 0, 0x0010, 0x800000aa00389b71) }
+
+pub fn container(path: u64) -> u32 needs { std.Unsafe } {
+    let text = std.ffi.Ptr.from_raw<u16>(path)
+    for n in 0..32768u64 {
+        if text.read_at(n) == 0 {
+            if n >= 4 && text.read_at(n-4) == 46 && (text.read_at(n-3) | 32) == 109 &&
+               (text.read_at(n-2) | 32) == 107 && (text.read_at(n-1) | 32) == 118 { return MKV }
+            if n >= 5 && text.read_at(n-5) == 46 && (text.read_at(n-4) | 32) == 119 &&
+               (text.read_at(n-3) | 32) == 101 && (text.read_at(n-2) | 32) == 98 &&
+               (text.read_at(n-1) | 32) == 109 { return WEBM }
+            return MP4
+        }
+    }
+    MP4
+}
+
+pub fn codec(format: u32) -> bloodvp.com.Guid { if format == WEBM { vp9() } else { h264() } }
+pub fn codec_name(format: u32) -> str { if format == WEBM { "VP9" } else { "H264" } }
+pub fn doc_type(format: u32) -> str { if format == WEBM { "webm" } else { "matroska" } }
+
+pub fn match_subtype(ty: u64, expected: bloodvp.com.Guid) -> bool needs { std.Unsafe, bloodvp.com.Call } {
+    let s = bloodvp.com.guid(0, 0, 0, 0)
+    let hr = bloodvp.com.Call.get_guid(bloodvp.com.slot(ty, 10), ty, subtype(), mut s)
+    hr >= 0 && s.a == expected.a && s.b == expected.b && s.c == expected.c && s.d0 == expected.d0 && s.d1 == expected.d1 && s.d2 == expected.d2 && s.d3 == expected.d3 && s.d4 == expected.d4 && s.d5 == expected.d5 && s.d6 == expected.d6 && s.d7 == expected.d7
+}
+
+pub fn dim(ty: u64) -> u64 needs { std.Unsafe, bloodvp.com.Call } {
+    let size = bloodvp.com.Out { value: 0 }
+    let _ = bloodvp.com.Call.get_wide(bloodvp.com.slot(ty, 8), ty, bloodvp.com.guid(0x1652c33d, 0xd6b2, 0x4012, 0xb83472030849a37d), mut size)
+    size.value
+}
+
+pub fn word(ty: u64, key: bloodvp.com.Guid) -> u32 needs { std.Unsafe, bloodvp.com.Call } {
+    let v = bloodvp.com.Word { value: 0 }
+    let _ = bloodvp.com.Call.get_word(bloodvp.com.slot(ty, 7), ty, key, mut v)
+    v.value
+}
+
+pub fn open(path: u64, expected: bloodvp.com.Guid, mut reader: bloodvp.com.Out, mut ty: bloodvp.com.Out) -> i32 needs { std.Unsafe, bloodvp.media.Mf, bloodvp.com.Call } {
+    let attrs = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.media.Mf.attributes(mut attrs, 2)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(attrs.value)
+    hr = bloodvp.com.Call.set_word(bloodvp.com.slot(attrs.value, 21), attrs.value, bloodvp.com.guid(0x98d5b065, 0x1374, 0x4847, 0x8d5d31520fee7156), 1)
+    if hr < 0 { return hr }
+    hr = bloodvp.media.Mf.reader(path, attrs.value, mut reader)
+    if hr < 0 { return hr }
+    hr = bloodvp.com.Call.select_stream(bloodvp.com.slot(reader.value, 4), reader.value, 0xfffffffe, 0)
+    if hr < 0 { return hr }
+    hr = bloodvp.com.Call.select_stream(bloodvp.com.slot(reader.value, 4), reader.value, VIDEO, 1)
+    if hr < 0 { return hr }
+    // Keep the native compressed type so Source Reader only demultiplexes.
+    hr = bloodvp.com.Call.native_type(bloodvp.com.slot(reader.value, 5), reader.value, VIDEO, 0, mut ty)
+    if hr < 0 { return hr }
+    if !match_subtype(ty.value, expected) { return 1 }
+    hr = bloodvp.com.Call.set_media_type(bloodvp.com.slot(reader.value, 7), reader.value, VIDEO, 0, ty.value)
+    if hr < 0 { return hr }
+    let active = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.indexed_out(bloodvp.com.slot(reader.value, 6), reader.value, VIDEO, mut active)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(active.value)
+    if !match_subtype(active.value, expected) { return 1 }
+    0
+}
+
+pub fn read(reader: u64, mut flags: bloodvp.com.Word, mut pts: bloodvp.com.Time, mut sample: bloodvp.com.Out) -> i32 needs { std.Unsafe, bloodvp.com.Call } {
+    let actual = bloodvp.com.Word { value: 0 }
+    bloodvp.com.Call.read_sample(bloodvp.com.slot(reader, 9), reader, VIDEO, 0, mut actual, mut flags, mut pts, mut sample)
+}
+
+pub fn describe(ty: u64, format: u32) needs { std.Unsafe, bloodvp.com.Call, bloodvp.core.Native, std.sys.Stdio } fails { std.sys.IoError } {
+    let size = dim(ty)
+    let profile = word(ty, bloodvp.com.guid(0xad76a80b, 0x2d5c, 0x4e0b, 0xb37564e520137036))
+    let level = word(ty, bloodvp.com.guid(0x96f66574, 0x11c5, 0x4015, 0x8666bff516436da7))
+    let sequence = bloodvp.com.Word { value: 0 }
+    let hr = bloodvp.core.Native.blob_size(bloodvp.com.slot(ty, 14), ty, bloodvp.com.guid(0x3c036de7, 0x3ad0, 0x4c9e, 0x9216ee6d6ac21cb3), mut sequence)
+    std.sys.Stdio.write_out("demux subtype=${codec_name(format)} width=${size >> 32} height=${size & 0xffffffff} profile=${profile} level=${level} sequence_bytes=${sequence.value} sequence_hr=${hr} converters=disabled\n")?
+}
+
+pub fn duration(sample: u64, mut d: bloodvp.com.Time) -> i32 needs { std.Unsafe, bloodvp.core.Native } {
+    bloodvp.core.Native.sample_time(bloodvp.com.slot(sample, 37), sample, mut d)
+}
+
+// Inspect the compressed buffer in-place, never coalesce or copy it.
+pub fn annex_b(sample: u64) -> bool needs { std.Unsafe, bloodvp.com.Call, bloodvp.core.Native } {
+    let buf = bloodvp.com.Out { value: 0 }
+    if bloodvp.com.Call.indexed_out(bloodvp.com.slot(sample, 40), sample, 0, mut buf) < 0 { return false }
+    defer bloodvp.com.release(buf.value)
+    let addr = bloodvp.com.Out { value: 0 }
+    let length = bloodvp.com.Word { value: 0 }
+    if bloodvp.core.Native.lock(bloodvp.com.slot(buf.value, 3), buf.value, mut addr, 0, mut length) < 0 { return false }
+    defer { let _ = bloodvp.core.Native.simple(bloodvp.com.slot(buf.value, 4), buf.value) }
+    if length.value < 4 || addr.value == 0 { return false }
+    let p = std.ffi.Ptr.from_raw<u8>(addr.value)
+    p.read() == 0 && p.read_at(1) == 0 && (p.read_at(2) == 1 || (p.read_at(2) == 0 && p.read_at(3) == 1))
+}
+
+pub fn run(path: u64) -> u32 needs { bloodvp.packet.Io, std.Unsafe, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.core.Native, bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    let format = container(path)
+    let native = format != MP4
+    if native && !bloodvp.matroska.file_matches(path,doc_type(format)) { return bloodvp.core.report_error("ebml_document_type",-2147024809,24)? }
+    let reader = bloodvp.com.Out { value: 0 }
+    let ty = bloodvp.com.Out { value: 0 }
+    let hr = open(path,codec(format),mut reader,mut ty)
+    defer bloodvp.com.release(ty.value)
+    defer bloodvp.com.release(reader.value)
+    if hr != 0 { return bloodvp.core.report_error("compressed_reader_open", hr, if hr == 1 { 24 } else { 21 })? }
+    bloodvp.core.mark("demux_ready")?
+    describe(ty.value,format)?
+    let packets = bloodvp.packet.empty()
+    let bounded = !native && bloodvp.packet.open(path, ty.value, dim(ty.value), mut packets)
+    defer bloodvp.packet.close(packets)
+    if native { std.sys.Stdio.write_out("packet_reader=MF_EBML document=${doc_type(format)} compressed=true\n")? }
+    else { std.sys.Stdio.write_out("packet_reader=BOUNDED_MP4 active=${bounded} samples=${packets.count} metadata_bytes=${packets.count.to_u64() * 40} max_packet=${packets.max_packet}\n")? }
+
+    let count = 0u64
+    let ticks = 0u64
+    loop {
+        let pts = bloodvp.com.Time { value: 0 }
+        let duration = bloodvp.com.Time { value: 0 }
+        let flags = bloodvp.com.Word { value: 0 }
+        let sample = bloodvp.com.Out { value: 0 }
+        hr = if bounded { bloodvp.packet.read(mut packets, mut flags, mut pts, mut sample) } else { read(reader.value, mut flags, mut pts, mut sample) }
+        defer bloodvp.com.release(sample.value)
+        if hr < 0 || (flags.value & 1) != 0 { return bloodvp.core.report_error("demux_read", hr, 21)? }
+        if (flags.value & 0x34) != 0 { return bloodvp.core.report_error("demux_type_changed", hr, 24)? }
+        if (flags.value & 0x100) != 0 { ticks += 1 }
+        if sample.value != 0 {
+            let dhr = bloodvp.demux.duration(sample.value, mut duration)
+            let discontinuity = word(sample.value, bloodvp.com.guid(0x9cdf01d9, 0xa0f0, 0x43ba, 0xb077eaa06cbd728a))
+            let annex = format != WEBM && annex_b(sample.value)
+            std.sys.Stdio.write_out("packet id=${count} pts=${pts.value} duration=${duration.value} duration_hr=${dhr} flags=${flags.value} discontinuity=${discontinuity} annex_b_prefix=${annex}\n")?
+            count += 1
+        }
+        if (flags.value & 2) != 0 { break }
+    }
+    std.sys.Stdio.write_out("demux eof=true packets=${count} ticks=${ticks}\n")?
+    if count == 0 { 21 } else { 0 }
+}
