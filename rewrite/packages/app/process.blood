@@ -1,0 +1,126 @@
+namespace feather.process
+
+@repr(C) @derive(Copy)
+pub struct Startup { size: u32, reserved: u64, desktop: u64, title: u64, x: u32, y: u32, width: u32, height: u32, chars_x: u32, chars_y: u32, fill: u32, flags: u32, show: u16, reserved_size: u16, reserved_bytes: u64, stdin: u64, stdout: u64, stderr: u64 }
+@repr(C) @derive(Copy)
+pub struct Info { process: u64, thread: u64, pid: u32, tid: u32 }
+@repr(C) @derive(Copy)
+pub struct PowerThrottling { version: u32, control: u32, state: u32 }
+@derive(Copy)
+pub struct Child { handle: u64, pid: u32 }
+
+pub extern service Api {
+    fn attrs(path: u64) -> u32 = "GetFileAttributesW"
+    fn open_event(access: u32, inherit: i32, name: u64) -> u64 = "OpenEventW"
+    fn create(app: u64, command: u64, pa: u64, ta: u64, inherit: i32, flags: u32, env: u64, cwd: u64, startup: Startup, mut info: Info) -> i32 = "CreateProcessW"
+    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn set_job(job: u64, info_class: i32, data: u64, bytes: u32) -> i32 = "SetInformationJobObject"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn resume(thread: u64) -> u32 = "ResumeThread"
+    fn working_set(process: u64, minimum: u64, maximum: u64) -> i32 = "SetProcessWorkingSetSize"
+    fn power_throttling(process: u64, info_class: u32, mut state: PowerThrottling, bytes: u32) -> i32 = "SetProcessInformation"
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn exit_code(process: u64, mut code: feather.win.Word) -> i32 = "GetExitCodeProcess"
+    fn release_mutex(handle: u64) -> i32 = "ReleaseMutex"
+    fn mutex(security: feather.ipc.Security, owner: i32, name: u64) -> u64 = "CreateMutexW"
+    fn timer(hwnd: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer"
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn event(security: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn reset(event: u64) -> i32 = "ResetEvent"
+    fn mapping(file: u64, security: u64, protect: u32, high: u32, low: u32, name: u64) -> u64 = "CreateFileMappingW"
+    fn map(mapping: u64, access: u32, high: u32, low: u32, size: u64) -> u64 = "MapViewOfFile"
+    fn unmap(view: u64) -> i32 = "UnmapViewOfFile"
+    fn move_file(from: u64, to: u64, flags: u32) -> i32 = "MoveFileExW"
+    fn flush_file(file: u64) -> i32 = "FlushFileBuffers"
+    fn delete_file(path: u64) -> i32 = "DeleteFileW"
+    fn set_handle(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+}
+
+pub fn empty() -> Child { Child { handle: 0, pid: 0 } }
+
+pub fn trim_startup_working_set(child: Child) -> bool needs { Api } {
+    Api.working_set(child.handle,0xffffffffffffffff,0xffffffffffffffff) != 0
+}
+
+// Windows argv quoting (including trailing backslashes). No shell is involved.
+pub fn quote(s: str) -> str {
+    let out = "\""
+    let slashes = 0u64
+    for ch in s.chars() {
+        if ch == 92 { slashes += 1; continue }
+        for _ in 0..slashes { out.push("\\") }
+        if ch == 34 {
+            for _ in 0..slashes { out.push("\\") }
+            out.push("\\\"")
+        } else {
+            let bytes = std.bytes.Bytes.new()
+            // The original character is encoded through a one-character string.
+            let _ = bytes
+            let v = Vec.new<u8>()
+            if ch < 128 { v.push(ch.to_u8()) }
+            else if ch < 2048 { v.push((192 | (ch >> 6)).to_u8()); v.push((128 | (ch & 63)).to_u8()) }
+            else if ch < 65536 { v.push((224 | (ch >> 12)).to_u8()); v.push((128 | ((ch >> 6) & 63)).to_u8()); v.push((128 | (ch & 63)).to_u8()) }
+            else { v.push((240 | (ch >> 18)).to_u8()); v.push((128 | ((ch >> 12) & 63)).to_u8()); v.push((128 | ((ch >> 6) & 63)).to_u8()); v.push((128 | (ch & 63)).to_u8()) }
+            try { out.push(std.text.from_utf8(v)?) } catch { std.Malformed { .. } => {} }
+        }
+        slashes = 0
+    }
+    for _ in 0..slashes*2 { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+pub fn make_job() -> u64 needs { Api, feather.win.Api, std.Unsafe } {
+    let job = Api.job(0,0)
+    if job == 0 { return 0 }
+    let limits = feather.win.Api.alloc(0x40,144)
+    if limits == 0 { let _ = feather.win.Api.close(job); return 0 }
+    defer { let _ = feather.win.Api.free(limits) }
+    std.ffi.MutPtr.from_raw<u32>(limits+16).write(0x2000)
+    if Api.set_job(job,9,limits,144) == 0 { let _ = feather.win.Api.close(job); return 0 }
+    job
+}
+
+pub fn spawn(job: u64, name: str, args: Vec<str>, log_name: str) -> Child needs { Api, feather.win.Api, std.Unsafe } {
+    let dir = feather.win.exe_dir()
+    let app = std.path.join(dir,name)
+    let command = quote(app)
+    for arg in args { command.push(" "); command.push(quote(arg)) }
+    let appw = feather.win.wide(app)
+    let cmdw = feather.win.wide(command)
+    let cwd = feather.win.wide(dir)
+    let logw = feather.win.wide(std.path.join(dir,log_name))
+    defer { let _ = feather.win.Api.free(appw); let _ = feather.win.Api.free(cmdw); let _ = feather.win.Api.free(cwd); let _ = feather.win.Api.free(logw) }
+    let log = if log_name.is_empty() { 0u64 } else { feather.win.Api.create_file(logw,0x40000000,7,0,2,0x80,0) }
+    if log != 0 && log != 0xffffffffffffffff { let _ = Api.set_handle(log,1,1) }
+    defer { if log != 0 && log != 0xffffffffffffffff { let _ = feather.win.Api.close(log) } }
+    let startup = Startup { size: 104, reserved: 0, desktop: 0, title: 0, x: 0, y: 0, width: 0, height: 0, chars_x: 0, chars_y: 0, fill: 0, flags: if log == 0 { 1u32 } else { 0x101u32 }, show: 0, reserved_size: 0, reserved_bytes: 0, stdin: 0, stdout: log, stderr: log }
+    let info = Info { process: 0, thread: 0, pid: 0, tid: 0 }
+    // Logged workers already have redirected streams and need no console session.
+    let creation_flags = if log == 0 { 0x08000004u32 } else { 0x0000000cu32 }
+    if Api.create(appw,cmdw,0,0,if log == 0 { 0 } else { 1 },creation_flags,0,cwd,startup,mut info) == 0 { return empty() }
+    defer { let _ = feather.win.Api.close(info.thread) }
+    if Api.assign(job,info.process) == 0 {
+        let _ = Api.terminate(info.process,50); let _ = feather.win.Api.close(info.process)
+        return empty()
+    }
+    if name == "Feather.Thumbnail.exe" {
+        let state = PowerThrottling { version: 1, control: 1, state: 1 }
+        let applied = Api.power_throttling(info.process,4,mut state,12) != 0
+        feather.win.log("thumbnail-ecoqos pid=${info.pid} applied=${applied}")
+    }
+    if Api.resume(info.thread) == 0xffffffff {
+        let _ = Api.terminate(info.process,50); let _ = feather.win.Api.close(info.process)
+        return empty()
+    }
+    feather.win.log("child-start pid=${info.pid} image=${name}")
+    Child { handle: info.process, pid: info.pid }
+}
+
+test "Windows command line quoting preserves Unicode, quotes and trailing separators" {
+    assert quote("C:\\đẹp thử\\") == "\"C:\\đẹp thử\\\\\""
+    assert quote("a\"b") == "\"a\\\"b\""
+    assert std.mem.size_of<Startup>() == 104
+    assert std.mem.size_of<Info>() == 24
+    assert std.mem.size_of<feather.ipc.Security>() == 24
+}

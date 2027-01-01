@@ -1,0 +1,41 @@
+namespace feather.tray
+
+@repr(C) @derive(Copy)
+pub struct Icon { size: u32, hwnd: u64, id: u32, flags: u32, callback: u32, icon: u64, tip: [u16;128], state: u32, state_mask: u32, info: [u16;256], timeout: u32, title: [u16;64], info_flags: u32, guid: [u8;16], balloon: u64 }
+@repr(C) @derive(Copy)
+pub struct Point { x: i32, y: i32 }
+pub extern service Api {
+    fn notify(cmd: u32, icon: Icon) -> i32 = "Shell_NotifyIconW"
+    fn load(instance: u64, name: u64) -> u64 = "LoadIconW"
+    fn menu() -> u64 = "CreatePopupMenu"
+    fn append(menu: u64, flags: u32, id: u64, label: u64) -> i32 = "AppendMenuW"
+    fn popup(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, hwnd: u64, rect: u64) -> u32 = "TrackPopupMenu"
+    fn cursor(mut point: Point) -> i32 = "GetCursorPos"
+    fn destroy(menu: u64) -> i32 = "DestroyMenu"
+}
+
+pub fn data(hwnd: u64) -> Icon needs { Api } {
+    let tip: [u16;128] = [0;128]
+    let text = "Feather Next | Double-click to open"
+    for i in 0..text.len() { tip[i] = text.byte(i).to_u16() }
+    Icon { size: 976, hwnd, id: 1, flags: 7, callback: 0x8020, icon: Api.load(0,32512), tip, state: 0, state_mask: 0, info: [0;256], timeout: 0, title: [0;64], info_flags: 0, guid: [0;16], balloon: 0 }
+}
+pub fn install(hwnd: u64) -> bool needs { Api } { Api.notify(0,data(hwnd)) != 0 }
+pub fn remove(hwnd: u64) needs { Api } { let _ = Api.notify(2,data(hwnd)) }
+pub fn popup(hwnd: u64, paused: bool) -> u32 needs { Api, feather.win.Api } {
+    let menu = Api.menu()
+    if menu == 0 { return 0 }
+    defer { let _ = Api.destroy(menu) }
+    let labels = ["Open Feather Next",if paused { "Resume" } else { "Pause — keep playback state" },"Stop — release video memory","Quit Feather Next"]
+    for i in 0..labels.len() {
+        let label = feather.win.wide(labels[i])
+        let _ = Api.append(menu,0,i+1,label)
+        let _ = feather.win.Api.free(label)
+    }
+    let point = Point { x: 0, y: 0 }
+    let _ = Api.cursor(mut point)
+    let _ = feather.win.Api.foreground(hwnd)
+    Api.popup(menu,0x102,point.x,point.y,0,hwnd,0)
+}
+
+test "Win64 notification icon layout" { assert std.mem.size_of<Icon>() == 976 }

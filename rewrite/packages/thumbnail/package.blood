@@ -1,0 +1,9 @@
+Package {
+    name: "featherthumb"
+    version: "0.1.0"
+    entry: "featherthumb.main.main"
+    ffi: Ffi {
+        symbols: ["@indirect", "CoInitializeEx", "CoUninitialize", "SHCreateItemFromParsingName", "GdiplusStartup", "GdiplusShutdown", "GdipCreateBitmapFromHBITMAP", "GdipGetImageWidth", "GdipGetImageHeight", "GdipSaveImageToFile", "GdipDisposeImage", "DeleteObject", "GetCommandLineW", "CommandLineToArgvW", "MultiByteToWideChar", "WideCharToMultiByte", "LocalAlloc", "LocalFree", "ExitProcess", "GetFileAttributesW", "DeleteFileW"]
+        windows: Link { libs: ["kernel32", "shell32", "ole32", "gdiplus", "gdi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

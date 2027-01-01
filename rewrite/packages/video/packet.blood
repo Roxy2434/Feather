@@ -1,0 +1,774 @@
+namespace bloodvp.packet
+
+// Bounded AVC/MP4 fast path. MF still supplies the negotiated media type.
+// Unsupported layouts fall back before the first packet reaches the decoder.
+pub const MAX_META: u64 = 8 * 1024 * 1024
+pub const MAX_SAMPLES: u32 = 200000
+pub const MAX_PACKET: u32 = 16 * 1024 * 1024
+
+@repr(C) @derive(Copy)
+pub struct Record { offset: u64, size: u32, flags: u32, pts: i64, duration: i64, dts: i64 }
+@derive(Copy)
+pub struct Cursor { file: u64, file_size: u64, records: u64, count: u32, index: u32, prefix: u64, prefix_size: u32, max_packet: u32, window: u64, window_start: u64, window_bytes: u32, last_end: u64, color: u32 }
+@derive(Copy)
+priv struct Box { payload: u64, end: u64 }
+@derive(Copy)
+priv struct Bits { data: u64, size: u64, at: u64, byte: u32, left: u32, zeros: u32, ok: bool }
+
+pub extern service Io {
+    fn wrapper(buffer: u64, offset: u32, bytes: u32, mut out: bloodvp.com.Out) -> i32 = "MFCreateMediaBufferWrapper"
+    fn copy(dest: u64, source: u64, bytes: u64) = "RtlMoveMemory"
+
+    fn file_open(path: u64, access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn file_size(file: u64, mut size: bloodvp.com.Time) -> i32 = "GetFileSizeEx"
+    fn file_seek(file: u64, offset: i64, result: u64, origin: u32) -> i32 = "SetFilePointerEx"
+    fn file_read(file: u64, data: u64, bytes: u32, mut read: bloodvp.com.Word, overlapped: u64) -> i32 = "ReadFile"
+    fn handle_close(handle: u64) -> i32 = "CloseHandle"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn free(addr: u64) -> u64 = "LocalFree"
+    fn sample(mut out: bloodvp.com.Out) -> i32 = "MFCreateSample"
+    fn buffer(bytes: u32, mut out: bloodvp.com.Out) -> i32 = "MFCreateMemoryBuffer"
+    @indirect fn blob_size(f: u64, attrs: u64, key: bloodvp.com.Guid, mut size: bloodvp.com.Word) -> i32
+    @indirect fn blob(f: u64, attrs: u64, key: bloodvp.com.Guid, data: u64, bytes: u32, mut written: bloodvp.com.Word) -> i32
+    @indirect fn lock(f: u64, buffer: u64, mut data: bloodvp.com.Out, maximum: u64, current: u64) -> i32
+    @indirect fn simple(f: u64, obj: u64) -> i32
+    @indirect fn set_length(f: u64, buffer: u64, bytes: u32) -> i32
+    @indirect fn add(f: u64, sample: u64, buffer: u64) -> i32
+    @indirect fn set_time(f: u64, sample: u64, value: i64) -> i32
+    @indirect fn set_wide(f: u64, attrs: u64, key: bloodvp.com.Guid, value: u64) -> i32
+    @indirect fn set_blob(f: u64, attrs: u64, key: bloodvp.com.Guid, data: u64, bytes: u32) -> i32
+}
+
+pub fn empty() -> Cursor { Cursor { file: 0, file_size: 0, records: 0, count: 0, index: 0, prefix: 0, prefix_size: 0, max_packet: 0, window: 0, window_start: 0, window_bytes: 0, last_end: 0, color: 0 } }
+pub fn close(c: Cursor) needs { Io, bloodvp.com.Call, std.Unsafe } {
+    bloodvp.com.release(c.window)
+    if c.file != 0 { let _ = Io.handle_close(c.file) }
+    if c.records != 0 { let _ = Io.free(c.records) }
+    if c.prefix != 0 { let _ = Io.free(c.prefix) }
+}
+
+priv fn be32(p: u64, n: u64, at: u64) -> u32 needs { std.Unsafe } {
+    if at > n || n - at < 4 { return 0 }
+    let b = std.ffi.Ptr.from_raw<u8>(p)
+    (b.read_at(at).to_u32() << 24) | (b.read_at(at + 1).to_u32() << 16) | (b.read_at(at + 2).to_u32() << 8) | b.read_at(at + 3).to_u32()
+}
+priv fn be64(p: u64, n: u64, at: u64) -> u64 needs { std.Unsafe } {
+    if at > n || n - at < 8 { return 0 }
+    (be32(p, n, at).to_u64() << 32) | be32(p, n, at + 4).to_u64()
+}
+priv fn none() -> Box { Box { payload: 0, end: 0 } }
+priv fn box_at(p: u64, n: u64, at: u64, end: u64) -> Box needs { std.Unsafe } {
+    if end > n || at > end || end - at < 8 { return none() }
+    let bytes = be32(p, n, at).to_u64()
+    let head = 8u64
+    if bytes == 1 {
+        if end - at < 16 { return none() }
+        bytes = be64(p, n, at + 8); head = 16
+    } else if bytes == 0 { bytes = end - at }
+    if bytes < head || bytes > end - at { return none() }
+    Box { payload: at + head, end: at + bytes }
+}
+priv fn find(p: u64, n: u64, start: u64, end: u64, kind: u32) -> Box needs { std.Unsafe } {
+    let at = start
+    while at < end {
+        let b = box_at(p, n, at, end)
+        if b.end == 0 { return none() }
+        if be32(p, n, at + 4) == kind { return b }
+        at = b.end
+    }
+    none()
+}
+priv fn entries(p: u64, n: u64, b: Box, stride: u64) -> u32 needs { std.Unsafe } {
+    if b.end == 0 || b.payload > b.end || b.end > n || b.end - b.payload < 8 || stride == 0 { return 0 }
+    let count = be32(p, n, b.payload + 4)
+    if count.to_u64() > (b.end - b.payload - 8) / stride { return 0 }
+    count
+}
+pub fn read_at(file: u64, size: u64, offset: u64, dest: u64, bytes: u32) -> bool needs { Io } {
+    if offset > size || bytes.to_u64() > size - offset { return false }
+    if Io.file_seek(file, offset.to_i64(), 0, 0) == 0 { return false }
+    let read = bloodvp.com.Word { value: 0 }
+    Io.file_read(file, dest, bytes, mut read, 0) != 0 && read.value == bytes
+}
+priv fn ticks(units: u64, scale: u32) -> i64 {
+    // Callers validate nonzero scale and a one-year maximum timestamp.
+    ((units / scale.to_u64()) * 10000000 + ((units % scale.to_u64()) * 10000000) / scale.to_u64()).to_i64()
+}
+priv fn start_code(p: u64, n: u64, at: u64) -> u32 needs { std.Unsafe } {
+    if at > n || n - at < 3 { return 0 }
+    let b = std.ffi.Ptr.from_raw<u8>(p)
+    if b.read_at(at) != 0 || b.read_at(at + 1) != 0 { return 0 }
+    if n - at >= 4 && b.read_at(at + 2) == 0 && b.read_at(at + 3) == 1 { return 4 }
+    if b.read_at(at + 2) == 1 { return 3 }
+    0
+}
+priv fn prefix_lengths(p: u64, n: u32, dest: u64) -> u32 needs { std.Unsafe } {
+    let at = 0u64
+    let count = 0u32
+    while at < n.to_u64() {
+        let head = start_code(p, n.to_u64(), at)
+        if head == 0 { return 0 }
+        let next = at + head.to_u64()
+        while next < n.to_u64() && start_code(p, n.to_u64(), next) == 0 { next += 1 }
+        if next == at + head.to_u64() { return 0 }
+        if dest != 0 { std.ffi.MutPtr.from_raw<u32>(dest).write_at(count.to_u64(), (next - at).to_u32()) }
+        count += 1; at = next
+    }
+    count
+}
+priv fn bit(mut b: Bits) -> u32 needs { std.Unsafe } {
+    if !b.ok { return 0 }
+    if b.left == 0 {
+        if b.at >= b.size { b.ok = false; return 0 }
+        let p = std.ffi.Ptr.from_raw<u8>(b.data)
+        let value = p.read_at(b.at).to_u32(); b.at += 1
+        if b.zeros >= 2 && value == 3 {
+            if b.at >= b.size || p.read_at(b.at) > 3 { b.ok = false; return 0 }
+            value = p.read_at(b.at).to_u32(); b.at += 1; b.zeros = 0
+        }
+        b.zeros = if value == 0 { b.zeros + 1 } else { 0u32 }
+        b.byte = value; b.left = 8
+    }
+    b.left -= 1
+    (b.byte >> b.left) & 1
+}
+priv fn bits(mut b: Bits, count: u32) -> u32 needs { std.Unsafe } {
+    let value = 0u32
+    for _i in 0..count.to_u64() { value = (value << 1) | bit(mut b) }
+    value
+}
+priv fn ue(mut b: Bits) -> u32 needs { std.Unsafe } {
+    let zeros = 0u32
+    while bit(mut b) == 0 {
+        if !b.ok || zeros >= 30 { b.ok = false; return 0 }
+        zeros += 1
+    }
+    (1u32 << zeros) - 1 + bits(mut b, zeros)
+}
+priv fn se(mut b: Bits) -> i64 needs { std.Unsafe } {
+    let value = ue(mut b)
+    if (value & 1) != 0 { ((value + 1) / 2).to_i64() } else { -(value / 2).to_i64() }
+}
+pub fn supported_color(primaries: u32, transfer: u32, matrix: u32) -> bool {
+    // ISO/IEC 14496-10 VUI / ISO BMFF nclx values: 1 = BT.709, 2 = unspecified.
+    (primaries == 1 || primaries == 2) && (transfer == 1 || transfer == 2) && (matrix == 1 || matrix == 2)
+}
+
+priv fn progressive_sps(data: u64, size: u64, mut color: bloodvp.com.Word, mut tagged_bt709: bloodvp.com.Word) -> bool needs { std.Unsafe } {
+    let b = Bits { data, size, at: 0, byte: 0, left: 0, zeros: 0, ok: true }
+    let profile = bits(mut b, 8)
+    let _constraints = bits(mut b, 8)
+    let _level = bits(mut b, 8)
+    if ue(mut b) > 31 { return false }
+    if profile == 100 {
+        if ue(mut b) != 1 || ue(mut b) != 0 || ue(mut b) != 0 { return false }
+        let _bypass = bit(mut b)
+        if bit(mut b) != 0 {
+            for i in 0..8u64 {
+                if bit(mut b) != 0 {
+                    let last = 8i64
+                    let next = 8i64
+                    let count = if i < 6 { 16u64 } else { 64u64 }
+                    for _j in 0..count {
+                        if next != 0 {
+                            let delta = se(mut b)
+                            if delta < -128 || delta > 127 { return false }
+                            next = (last + delta + 256) % 256
+                        }
+                        if next != 0 { last = next }
+                    }
+                }
+            }
+        }
+    } else if profile != 66 && profile != 77 && profile != 88 { return false }
+    if ue(mut b) > 12 { return false }
+    let order = ue(mut b)
+    if order == 0 { if ue(mut b) > 12 { return false } }
+    else if order == 1 {
+        let _zero = bit(mut b)
+        let _nonref = se(mut b)
+        let _bottom = se(mut b)
+        let cycle = ue(mut b)
+        if cycle > 255 { return false }
+        for _i in 0..cycle.to_u64() { let _offset = se(mut b) }
+    } else if order != 2 { return false }
+    if ue(mut b) > 16 { return false }
+    let _gaps = bit(mut b)
+    if ue(mut b) > 4095 || ue(mut b) > 4095 { return false }
+    let frame_only = bit(mut b)
+    if !b.ok || frame_only != 1 { return false }
+    let _direct = bit(mut b)
+    if bit(mut b) != 0 { for _i in 0..4 { let _crop = ue(mut b) } }
+    color.value = 0
+    if bit(mut b) != 0 {
+        if bit(mut b) != 0 {
+            let aspect = bits(mut b,8)
+            if aspect == 255 { let _sar_w = bits(mut b,16); let _sar_h = bits(mut b,16) }
+        }
+        if bit(mut b) != 0 { let _overscan = bit(mut b) }
+        if bit(mut b) != 0 {
+            let _format = bits(mut b,3)
+            let full_range = bit(mut b)
+            color.value = if full_range != 0 { 36u32 } else { 20u32 }
+            if bit(mut b) != 0 {
+                let primaries = bits(mut b,8)
+                let transfer = bits(mut b,8)
+                let matrix = bits(mut b,8)
+                if !supported_color(primaries,transfer,matrix) { return false }
+                if primaries == 1 && transfer == 1 && matrix == 1 { tagged_bt709.value = 1 }
+            }
+        }
+    }
+    b.ok
+}
+priv fn progressive_prefix(p: u64, n: u32, mut color: bloodvp.com.Word, mut tagged_bt709: bloodvp.com.Word) -> bool needs { std.Unsafe } {
+    let at = 0u64
+    let sps = 0u32
+    let pps = 0u32
+    tagged_bt709.value = 1
+    while at < n.to_u64() {
+        let head = start_code(p, n.to_u64(), at)
+        if head == 0 { return false }
+        let next = at + head.to_u64()
+        while next < n.to_u64() && start_code(p, n.to_u64(), next) == 0 { next += 1 }
+        if next <= at + head.to_u64() { return false }
+        let nal = std.ffi.Ptr.from_raw<u8>(p).read_at(at + head.to_u64()) & 31
+        if nal == 7 {
+            let current = bloodvp.com.Word { value: 0 }
+            let tagged = bloodvp.com.Word { value: 0 }
+            if !progressive_sps(p + at + head.to_u64() + 1, next - at - head.to_u64() - 1,mut current,mut tagged) { return false }
+            if tagged.value == 0 { tagged_bt709.value = 0 }
+            if current.value != 0 {
+                if color.value != 0 && color.value != current.value { return false }
+                color.value = current.value
+            }
+            sps += 1
+        } else if nal == 8 { pps += 1 } else { return false }
+        at = next
+    }
+    sps != 0 && pps != 0
+}
+priv fn record(c: Cursor, index: u32) -> Record needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Record>(c.records).read_at(index.to_u64())
+}
+priv fn store(c: Cursor, index: u32, r: Record) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Record>(c.records).write_at(index.to_u64(), r)
+}
+priv fn index_at(order: u64, at: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(order).read_at(at.to_u64()) }
+priv fn swap(order: u64, a: u32, b: u32) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u32>(order)
+    let old = p.read_at(a.to_u64())
+    p.write_at(a.to_u64(), p.read_at(b.to_u64()))
+    p.write_at(b.to_u64(), old)
+}
+priv fn sift(c: Cursor, order: u64, root: u32, end: u32) needs { std.Unsafe } {
+    let at = root
+    loop {
+        let child = at * 2 + 1
+        if child >= end { return }
+        if child + 1 < end && record(c, index_at(order, child + 1)).pts > record(c, index_at(order, child)).pts { child += 1 }
+        if record(c, index_at(order, at)).pts >= record(c, index_at(order, child)).pts { return }
+        swap(order, at, child); at = child
+    }
+}
+priv fn presentation_durations(c: Cursor) -> bool needs { std.Unsafe, Io } {
+    let order = Io.alloc(0, c.count.to_u64() * 4)
+    if order == 0 { return false }
+    defer { let _ = Io.free(order) }
+    let p = std.ffi.MutPtr.from_raw<u32>(order)
+    for i in 0..c.count.to_u64() { p.write_at(i, i.to_u32()) }
+    let root = c.count / 2
+    while root != 0 { root -= 1; sift(c, order, root, c.count) }
+    let end = c.count
+    while end > 1 { end -= 1; swap(order, 0, end); sift(c, order, 0, end) }
+    for i in 0..(c.count - 1).to_u64() {
+        let id = index_at(order, i.to_u32())
+        let r = record(c, id)
+        let next = record(c, index_at(order, (i + 1).to_u32()))
+        if next.pts <= r.pts { return false }
+        r.duration = next.pts - r.pts
+        store(c, id, r)
+    }
+    true
+}
+
+priv fn parse(p: u64, n: u64, shape: u64, mut c: Cursor) -> bool needs { std.Unsafe, Io } {
+    let stbl = none()
+    let mdhd = none()
+    let edts = none()
+    let video_tracks = 0u32
+    let at = 0u64
+    while at < n {
+        let tr = box_at(p, n, at, n)
+        if tr.end == 0 { return false }
+        if be32(p, n, at + 4) == 0x7472616b {
+            let mdia = find(p, n, tr.payload, tr.end, 0x6d646961)
+            if mdia.end == 0 { return false }
+            let hdlr = find(p, n, mdia.payload, mdia.end, 0x68646c72)
+            if hdlr.end == 0 || hdlr.end - hdlr.payload < 12 { return false }
+            if be32(p, n, hdlr.payload + 8) == 0x76696465 {
+                video_tracks += 1
+                if video_tracks != 1 { return false }
+                mdhd = find(p, n, mdia.payload, mdia.end, 0x6d646864)
+                let minf = find(p, n, mdia.payload, mdia.end, 0x6d696e66)
+                if minf.end == 0 { return false }
+                let dinf = find(p, n, minf.payload, minf.end, 0x64696e66)
+                if dinf.end == 0 { return false }
+                let dref = find(p, n, dinf.payload, dinf.end, 0x64726566)
+                if dref.end == 0 || dref.end - dref.payload < 8 || be32(p, n, dref.payload) != 0 || be32(p, n, dref.payload + 4) != 1 { return false }
+                let url = box_at(p, n, dref.payload + 8, dref.end)
+                if url.end == 0 || url.end - url.payload < 4 || be32(p, n, dref.payload + 12) != 0x75726c20 || be32(p, n, url.payload) != 1 { return false }
+                stbl = find(p, n, minf.payload, minf.end, 0x7374626c)
+                edts = find(p, n, tr.payload, tr.end, 0x65647473)
+            }
+        }
+        // Fragmented files deliberately use the established MF reader.
+        if be32(p, n, at + 4) == 0x6d766578 { return false }
+        at = tr.end
+    }
+    if video_tracks != 1 || mdhd.end == 0 || stbl.end == 0 { return false }
+    let version = be32(p, n, mdhd.payload) >> 24
+    let scale_at = mdhd.payload + if version == 0 { 12u64 } else { 20u64 }
+    if version > 1 || mdhd.end < scale_at || mdhd.end - scale_at < 4 { return false }
+    let scale = be32(p, n, scale_at)
+    if scale == 0 { return false }
+    let stsd = find(p, n, stbl.payload, stbl.end, 0x73747364)
+    if stsd.end == 0 || stsd.end - stsd.payload < 16 || be32(p, n, stsd.payload) != 0 || be32(p, n, stsd.payload + 4) != 1 { return false }
+    let avc = box_at(p, n, stsd.payload + 8, stsd.end)
+    if avc.end == 0 || avc.end - avc.payload < 78 || be32(p, n, stsd.payload + 12) != 0x61766331 { return false }
+    // VisualSampleEntry width/height, kept identical to MF's negotiated type.
+    let wh = be32(p, n, avc.payload + 24)
+    if (wh >> 16).to_u64() != (shape >> 32) || (wh & 65535).to_u64() != (shape & 0xffffffff) { return false }
+    let config = find(p, n, avc.payload + 78, avc.end, 0x61766343)
+    let colr = find(p,n,avc.payload+78,avc.end,0x636f6c72)
+    if colr.end != 0 {
+        if colr.end-colr.payload < 10 { return false }
+        let kind = be32(p,n,colr.payload)
+        if kind != 0x6e636c78 && kind != 0x6e636c63 { return false }
+        let a = be32(p,n,colr.payload+4)
+        let tail = std.ffi.Ptr.from_raw<u8>(p)
+        let matrix = (tail.read_at(colr.payload+8).to_u32()<<8) | tail.read_at(colr.payload+9).to_u32()
+        if !supported_color(a>>16,a&65535,matrix) { return false }
+        c.color = if kind == 0x6e636c78 { 20u32 } else { 0u32 }
+        if kind == 0x6e636c78 {
+            if colr.end-colr.payload < 11 { return false }
+            if (tail.read_at(colr.payload+10)&128) != 0 { c.color = 36 }
+        }
+    }
+    if config.end == 0 || config.end - config.payload < 7 { return false }
+    let b = std.ffi.Ptr.from_raw<u8>(p)
+    if b.read_at(config.payload) != 1 || (b.read_at(config.payload + 4) & 3) != 3 { return false }
+    // External data references and protected sample entries are not admitted.
+    if b.read_at(avc.payload + 6) != 0 || b.read_at(avc.payload + 7) != 1 { return false }
+    if find(p, n, avc.payload + 78, avc.end, 0x73696e66).end != 0 { return false }
+    let sizes = find(p, n, stbl.payload, stbl.end, 0x7374737a)
+    if sizes.end == 0 || sizes.end - sizes.payload < 12 || be32(p, n, sizes.payload) != 0 { return false }
+    let fixed = be32(p, n, sizes.payload + 4)
+    c.count = be32(p, n, sizes.payload + 8)
+    if c.count == 0 || c.count > MAX_SAMPLES { return false }
+    if fixed == 0 && c.count.to_u64() > (sizes.end - sizes.payload - 12) / 4 { return false }
+    c.records = Io.alloc(0x40, c.count.to_u64() * 40)
+    if c.records == 0 { return false }
+    for i in 0..c.count.to_u64() {
+        let size = if fixed == 0 { be32(p, n, sizes.payload + 12 + i * 4) } else { fixed }
+        if size == 0 || size > MAX_PACKET { return false }
+        if size > c.max_packet { c.max_packet = size }
+        store(c, i.to_u32(), Record { offset: 0, size, flags: 0, pts: 0, duration: 0, dts: 0 })
+    }
+    let chunks = find(p, n, stbl.payload, stbl.end, 0x7374636f)
+    let wide = find(p, n, stbl.payload, stbl.end, 0x636f3634)
+    if chunks.end != 0 && wide.end != 0 { return false }
+    let chunk_table = if chunks.end != 0 { chunks } else { wide }
+    let stride = if chunks.end != 0 { 4u64 } else { 8u64 }
+    let chunk_count = entries(p, n, chunk_table, stride)
+    let map = find(p, n, stbl.payload, stbl.end, 0x73747363)
+    let map_count = entries(p, n, map, 12)
+    if chunk_count == 0 || chunk_count > c.count || map_count == 0 || map_count > chunk_count || be32(p, n, chunk_table.payload) != 0 || be32(p, n, map.payload) != 0 { return false }
+    let previous = 0u32
+    for i in 0..map_count.to_u64() {
+        let e = map.payload + 8 + i * 12
+        let first = be32(p, n, e)
+        if first == 0 || first <= previous || first > chunk_count || (i == 0 && first != 1) { return false }
+        if be32(p, n, e + 4) == 0 || be32(p, n, e + 4) > c.count || be32(p, n, e + 8) != 1 { return false }
+        previous = first
+    }
+    let mi = 0u64
+    let si = 0u32
+    for ci in 0..chunk_count.to_u64() {
+        while mi + 1 < map_count.to_u64() && ci + 1 >= be32(p, n, map.payload + 8 + (mi + 1) * 12).to_u64() { mi += 1 }
+        let per = be32(p, n, map.payload + 12 + mi * 12)
+        let offset = if stride == 4 { be32(p, n, chunk_table.payload + 8 + ci * 4).to_u64() } else { be64(p, n, chunk_table.payload + 8 + ci * 8) }
+        for _j in 0..per.to_u64() {
+            if si >= c.count { return false }
+            let r = record(c, si)
+            if offset > c.file_size || r.size.to_u64() > c.file_size - offset { return false }
+            r.offset = offset; store(c, si, r)
+            offset += r.size.to_u64(); si += 1
+        }
+    }
+    if si != c.count { return false }
+    let stts = find(p, n, stbl.payload, stbl.end, 0x73747473)
+    let times = entries(p, n, stts, 8)
+    if times == 0 || times > c.count || be32(p, n, stts.payload) != 0 { return false }
+    si = 0
+    let units = 0u64
+    for ti in 0..times.to_u64() {
+        let repeat = be32(p, n, stts.payload + 8 + ti * 8)
+        let delta = be32(p, n, stts.payload + 12 + ti * 8)
+        if repeat == 0 || repeat > c.count - si || delta == 0 { return false }
+        for _j in 0..repeat.to_u64() {
+            if units / scale.to_u64() > 31536000 { return false }
+            let r = record(c, si)
+            r.dts = ticks(units, scale); r.pts = r.dts; r.duration = ticks(delta.to_u64(), scale)
+            if r.duration <= 0 { return false }
+            store(c, si, r); units += delta.to_u64(); si += 1
+        }
+    }
+    if si != c.count || units / scale.to_u64() > 31536000 { return false }
+    let ctts = find(p, n, stbl.payload, stbl.end, 0x63747473)
+    let first_offset = 0u64
+    if ctts.end != 0 {
+        let count = entries(p, n, ctts, 8)
+        let ver = be32(p, n, ctts.payload) >> 24
+        if count == 0 || count > c.count || ver > 1 || (be32(p, n, ctts.payload) & 0xffffff) != 0 { return false }
+        si = 0
+        for ti in 0..count.to_u64() {
+            let repeat = be32(p, n, ctts.payload + 8 + ti * 8)
+            let offset = be32(p, n, ctts.payload + 12 + ti * 8)
+            if repeat == 0 || repeat > c.count - si || (ver == 1 && offset > 0x7fffffff) { return false }
+            if ti == 0 { first_offset = offset.to_u64() }
+            for _j in 0..repeat.to_u64() {
+                let r = record(c, si)
+                r.pts += ticks(offset.to_u64(), scale)
+                if offset != 0 { r.flags = r.flags | 2 }
+                store(c, si, r); si += 1
+            }
+        }
+        if si != c.count { return false }
+    }
+    if edts.end != 0 {
+        let edit = find(p, n, edts.payload, edts.end, 0x656c7374)
+        if edit.end == 0 || edit.end - edit.payload < 20 || (be32(p, n, edit.payload) & 0xffffff) != 0 || be32(p, n, edit.payload + 4) != 1 { return false }
+        let ver = be32(p, n, edit.payload) >> 24
+        let segment = 0u64
+        let media = 0u64
+        let rate = 0u32
+        if ver == 0 {
+            segment = be32(p, n, edit.payload + 8).to_u64(); media = be32(p, n, edit.payload + 12).to_u64()
+            rate = be32(p, n, edit.payload + 16)
+        } else if ver == 1 && edit.end - edit.payload >= 28 {
+            segment = be64(p, n, edit.payload + 8); media = be64(p, n, edit.payload + 16)
+            rate = be32(p, n, edit.payload + 24)
+        } else { return false }
+        if media != first_offset || rate != 0x00010000 { return false }
+        let movie = find(p, n, 0, n, 0x6d766864)
+        if movie.end == 0 { return false }
+        let mv = be32(p, n, movie.payload) >> 24
+        let loc = movie.payload + if mv == 0 { 12u64 } else { 20u64 }
+        if mv > 1 || movie.end < loc || movie.end - loc < 4 { return false }
+        let movie_scale = be32(p, n, loc)
+        if movie_scale == 0 || segment / movie_scale.to_u64() > 31536000 { return false }
+        let difference = ticks(segment, movie_scale) - ticks(units, scale)
+        let tolerance = 10000000i64 / movie_scale.to_i64() + 1
+        if difference < -tolerance || difference > tolerance { return false }
+    }
+    let sync = find(p, n, stbl.payload, stbl.end, 0x73747373)
+    if sync.end == 0 {
+        for i in 0..c.count.to_u64() { let r = record(c, i.to_u32()); r.flags = r.flags | 1; store(c, i.to_u32(), r) }
+    } else {
+        let count = entries(p, n, sync, 4)
+        if count == 0 || count > c.count || be32(p, n, sync.payload) != 0 { return false }
+        previous = 0
+        for i in 0..count.to_u64() {
+            let id = be32(p, n, sync.payload + 8 + i * 4)
+            if id <= previous || id > c.count || (i == 0 && id != 1) { return false }
+            let r = record(c, id - 1); r.flags = r.flags | 1; store(c, id - 1, r)
+            previous = id
+        }
+    }
+    presentation_durations(c)
+}
+
+pub fn open(path: u64, ty: u64, shape: u64, mut c: Cursor) -> bool needs { std.Unsafe, Io, bloodvp.com.Call } {
+    let accepted = false
+    defer { if !accepted { close(c); c = empty() } }
+    let file = Io.file_open(path, 0x80000000, 1, 0, 3, 0x08000080, 0)
+    if file == 0 || file == 0xffffffffffffffff { return false }
+    c.file = file
+    let size = bloodvp.com.Time { value: 0 }
+    if Io.file_size(file, mut size) == 0 || size.value < 8 { return false }
+    c.file_size = size.value.to_u64()
+    let header = Io.alloc(0, 16)
+    if header == 0 { return false }
+    defer { let _ = Io.free(header) }
+    let offset = 0u64
+    let meta_offset = 0u64
+    let meta_bytes = 0u64
+    let boxes = 0u32
+    while offset < c.file_size {
+        if boxes >= 100000 || !read_at(file, c.file_size, offset, header, 8) { return false }
+        boxes += 1
+        let bytes = be32(header, 8, 0).to_u64()
+        let kind = be32(header, 8, 4)
+        let head = 8u64
+        if bytes == 1 {
+            if !read_at(file, c.file_size, offset, header, 16) { return false }
+            bytes = be64(header, 16, 8); head = 16
+        } else if bytes == 0 { bytes = c.file_size - offset }
+        if bytes < head || bytes > c.file_size - offset { return false }
+        if kind == 0x6d6f6f66 { return false }
+        if kind == 0x6d6f6f76 {
+            if meta_bytes != 0 { return false }
+            meta_offset = offset + head; meta_bytes = bytes - head
+        }
+        offset += bytes
+    }
+    if meta_bytes == 0 || meta_bytes > MAX_META { return false }
+    let meta = Io.alloc(0, meta_bytes)
+    if meta == 0 { return false }
+    defer { let _ = Io.free(meta) }
+    if !read_at(file, c.file_size, meta_offset, meta, meta_bytes.to_u32()) || !parse(meta, meta_bytes, shape, mut c) { return false }
+    let color = bloodvp.com.Word { value: c.color }
+    let tagged = bloodvp.com.Word { value: 0 }
+    if !load_avc_prefix(ty,mut c,mut color,mut tagged) { return false }
+    c.color = color.value
+    accepted = true
+    true
+}
+
+pub fn load_avc_prefix(ty: u64, mut c: Cursor, mut color: bloodvp.com.Word, mut tagged_bt709: bloodvp.com.Word) -> bool needs { std.Unsafe, Io } {
+    let sequence = bloodvp.com.guid(0x3c036de7, 0x3ad0, 0x4c9e, 0x9216ee6d6ac21cb3)
+    let length = bloodvp.com.Word { value: 0 }
+    if Io.blob_size(bloodvp.com.slot(ty, 14), ty, sequence, mut length) < 0 || length.value == 0 || length.value > 65536 { return false }
+    c.prefix = Io.alloc(0, length.value.to_u64())
+    if c.prefix == 0 { return false }
+    let written = bloodvp.com.Word { value: 0 }
+    if Io.blob(bloodvp.com.slot(ty, 15), ty, sequence, c.prefix, length.value, mut written) < 0 || written.value != length.value { return false }
+    c.prefix_size = length.value
+    progressive_prefix(c.prefix, c.prefix_size,mut color,mut tagged_bt709)
+}
+
+test "SDR BT709 acceptance excludes HDR transfer and wide-gamut matrices" {
+    assert supported_color(1,1,1)
+    assert supported_color(2,2,2)
+    assert !supported_color(9,16,9)
+    assert !supported_color(9,18,9)
+    assert !supported_color(1,16,1)
+    assert !supported_color(1,1,6)
+}
+
+// A wrapper retains its backing IMFMediaBuffer. Windows can retire an old
+// window when all decoder-owned wrappers release it; no refcount polling or
+// overwriting live packet storage is needed.
+pub fn rewind(mut c: Cursor) needs { bloodvp.com.Call, std.Unsafe } {
+    bloodvp.com.release(c.window)
+    c.window = 0; c.window_bytes = 0; c.last_end = 0; c.index = 0
+}
+
+// Resolve a checkpoint in presentation order and select a preceding sync
+// sample in decode order. Refuse distant prerolls so a resume has a bound.
+pub fn restore(mut c: Cursor, pts: i64) -> bool needs { std.Unsafe } {
+    if c.window != 0 || c.index != 0 || c.count == 0 || pts < 0 { return false }
+    let sync = 0u32
+    for i in 0..c.count {
+        let item = record(c,i)
+        if (item.flags & 1) != 0 && item.pts <= pts { sync = i }
+        if item.pts == pts {
+            if i-sync > 600 || (record(c,sync).flags & 1) == 0 { return false }
+            c.index = sync
+            return true
+        }
+    }
+    false
+}
+priv fn backing(mut c: Cursor, r: Record) -> i32 needs { std.Unsafe, Io, bloodvp.com.Call } {
+    let fits = c.window != 0 && r.offset >= c.window_start && r.offset - c.window_start <= c.window_bytes.to_u64() && r.size.to_u64() <= c.window_bytes.to_u64() - (r.offset - c.window_start)
+    if fits && r.offset >= c.last_end { return 0 }
+    bloodvp.com.release(c.window); c.window = 0; c.window_bytes = 0
+    let bytes = if r.size > 2 * 1024 * 1024 { r.size.to_u64() } else { 2u64 * 1024 * 1024 }
+    if bytes > c.file_size - r.offset { bytes = c.file_size - r.offset }
+    let buffer = bloodvp.com.Out { value: 0 }
+    let hr = Io.buffer(bytes.to_u32(), mut buffer)
+    if hr < 0 { return hr }
+    c.window = buffer.value; c.window_start = r.offset
+    let data = bloodvp.com.Out { value: 0 }
+    hr = Io.lock(bloodvp.com.slot(c.window, 3), c.window, mut data, 0, 0)
+    if hr < 0 { return hr }
+    let ok = data.value != 0 && read_at(c.file, c.file_size, r.offset, data.value, bytes.to_u32())
+    let unlocked = Io.simple(bloodvp.com.slot(c.window, 4), c.window)
+    if !ok { return -2147467259 }
+    if unlocked < 0 { return unlocked }
+    hr = Io.set_length(bloodvp.com.slot(c.window, 6), c.window, bytes.to_u32())
+    if hr < 0 { return hr }
+    c.window_bytes = bytes.to_u32()
+    0
+}
+
+pub fn read(mut c: Cursor, mut flags: bloodvp.com.Word, mut pts: bloodvp.com.Time, mut sample: bloodvp.com.Out) -> i32 needs { std.Unsafe, Io, bloodvp.com.Call } {
+    flags.value = 0; sample.value = 0
+    if c.index >= c.count { flags.value = 2; return 0 }
+    let r = record(c, c.index)
+    let prefix = if (r.flags & 1) != 0 { c.prefix_size } else { 0u32 }
+    let total = r.size + prefix
+    let hr = backing(mut c, r)
+    if hr < 0 { return hr }
+    let view = bloodvp.com.Out { value: 0 }
+    hr = Io.wrapper(c.window, (r.offset - c.window_start).to_u32(), r.size, mut view)
+    if hr < 0 { return hr }
+    let buffer = bloodvp.com.Out { value: view.value }
+    if prefix != 0 {
+        // Sync samples need a prepended SPS/PPS header. Copy just these
+        // packets, leaving the shared read window's bytes untouched.
+        buffer.value = 0
+        hr = Io.buffer(total, mut buffer)
+        if hr < 0 { bloodvp.com.release(view.value); return hr }
+    }
+    defer bloodvp.com.release(buffer.value)
+    let data = bloodvp.com.Out { value: 0 }
+    hr = Io.lock(bloodvp.com.slot(buffer.value, 3), buffer.value, mut data, 0, 0)
+    if hr < 0 { if prefix != 0 { bloodvp.com.release(view.value) }; return hr }
+    let locked = true
+    defer { if locked { let _ = Io.simple(bloodvp.com.slot(buffer.value, 4), buffer.value) } }
+    if data.value == 0 { if prefix != 0 { bloodvp.com.release(view.value) }; return -2147467259 }
+    if prefix != 0 {
+        let source = bloodvp.com.Out { value: 0 }
+        hr = Io.lock(bloodvp.com.slot(view.value, 3), view.value, mut source, 0, 0)
+        if hr >= 0 {
+            if source.value != 0 { Io.copy(data.value + prefix.to_u64(), source.value, r.size.to_u64()) }
+            let unlock_hr = Io.simple(bloodvp.com.slot(view.value, 4), view.value)
+            if source.value == 0 { hr = -2147467259 } else if unlock_hr < 0 { hr = unlock_hr }
+        }
+        bloodvp.com.release(view.value)
+        if hr < 0 { return hr }
+    }
+    let raw = data.value + prefix.to_u64()
+    let p = std.ffi.MutPtr.from_raw<u8>(raw)
+    let at = 0u64
+    let nals = 0u32
+    while at < r.size.to_u64() {
+        if r.size.to_u64() - at < 4 { return -2147024809 }
+        let bytes = be32(raw, r.size.to_u64(), at).to_u64()
+        if bytes == 0 || bytes > r.size.to_u64() - at - 4 { return -2147024809 }
+        at += bytes + 4; nals += 1
+    }
+    let prefix_nals = if prefix != 0 { prefix_lengths(c.prefix, prefix, 0) } else { 0u32 }
+    let lengths_size = (nals + prefix_nals) * 4
+    let lengths = Io.alloc(0, lengths_size.to_u64())
+    if lengths == 0 { return -2147024882 }
+    defer { let _ = Io.free(lengths) }
+    if prefix != 0 { let _ = prefix_lengths(c.prefix, prefix, lengths) }
+    let nal_index = prefix_nals.to_u64()
+    at = 0
+    while at < r.size.to_u64() {
+        let bytes = be32(raw, r.size.to_u64(), at).to_u64()
+        std.ffi.MutPtr.from_raw<u32>(lengths).write_at(nal_index, (bytes + 4).to_u32())
+        p.write_at(at, 0); p.write_at(at + 1, 0); p.write_at(at + 2, 0); p.write_at(at + 3, 1)
+        at += bytes + 4; nal_index += 1
+    }
+    let out = std.ffi.MutPtr.from_raw<u8>(data.value)
+    let source = std.ffi.Ptr.from_raw<u8>(c.prefix)
+    for i in 0..prefix.to_u64() { out.write_at(i, source.read_at(i)) }
+    hr = Io.simple(bloodvp.com.slot(buffer.value, 4), buffer.value); locked = false
+    if hr < 0 { return hr }
+    if prefix != 0 {
+        hr = Io.set_length(bloodvp.com.slot(buffer.value, 6), buffer.value, total)
+        if hr < 0 { return hr }
+    }
+    let result = bloodvp.com.Out { value: 0 }
+    hr = Io.sample(mut result)
+    if hr < 0 { return hr }
+    let returned = false
+    defer { if !returned { bloodvp.com.release(result.value) } }
+    hr = Io.add(bloodvp.com.slot(result.value, 42), result.value, buffer.value)
+    if hr < 0 { return hr }
+    hr = Io.set_blob(bloodvp.com.slot(result.value, 26), result.value, bloodvp.com.guid(0x19124e7c, 0xad4b, 0x465f, 0xbb1820186287b6af), lengths, lengths_size)
+    if hr < 0 { return hr }
+    hr = Io.set_time(bloodvp.com.slot(result.value, 36), result.value, r.pts)
+    if hr < 0 { return hr }
+    hr = Io.set_time(bloodvp.com.slot(result.value, 38), result.value, r.duration)
+    if hr < 0 { return hr }
+    if (r.flags & 1) != 0 {
+        hr = bloodvp.com.Call.set_word(bloodvp.com.slot(result.value, 21), result.value, bloodvp.com.guid(0x9cdf01d8, 0xa0f0, 0x43ba, 0xb077eaa06cbd728a), 1)
+        if hr < 0 { return hr }
+    }
+    if c.last_end == 0 {
+        hr = bloodvp.com.Call.set_word(bloodvp.com.slot(result.value, 21), result.value, bloodvp.com.guid(0x9cdf01d9, 0xa0f0, 0x43ba, 0xb077eaa06cbd728a), 1)
+        if hr < 0 { return hr }
+    }
+    if (r.flags & 2) != 0 {
+        hr = Io.set_wide(bloodvp.com.slot(result.value, 22), result.value, bloodvp.com.guid(0x73a954d4, 0x09e2, 0x4861, 0xbefc94bd97c08e6e), r.dts.to_u64())
+        if hr < 0 { return hr }
+    }
+    pts.value = r.pts; sample.value = result.value; c.index += 1; c.last_end = r.offset + r.size.to_u64(); returned = true
+    0
+}
+
+test "Bounded packet ABI and rational timestamps" {
+    assert std.mem.size_of<Record>() == 40
+    assert ticks(256, 15360) == 166666
+    assert ticks(512, 15360) == 333333
+    assert ticks(256, 15360) + ticks(1024, 15360) == 833332
+    assert MAX_SAMPLES.to_u64() * 40 <= 8 * 1024 * 1024
+}
+
+test "MP4 boxes reject truncated and overflowing sizes" {
+    provide { std.Unsafe } { provide { Io, bloodvp.com.Call } {
+        let p = Io.alloc(0x40, 32)
+        assert p != 0
+        defer { let _ = Io.free(p) }
+        let b = std.ffi.MutPtr.from_raw<u8>(p)
+        b.write_at(3, 8)
+        assert box_at(p, 8, 0, 8).end == 8
+        b.write_at(3, 7)
+        assert box_at(p, 8, 0, 8).end == 0
+        b.write_at(3, 9)
+        assert box_at(p, 8, 0, 8).end == 0
+        b.write_at(3, 1); b.write_at(15, 16)
+        assert box_at(p, 16, 0, 16).payload == 16
+        for i in 8..16u64 { b.write_at(i, 255) }
+        assert box_at(p, 16, 0, 16).end == 0
+        assert box_at(p, 8, 9, 8).end == 0
+        assert entries(p, 32, Box { payload: 20, end: 16 }, 4) == 0
+    } }
+}
+
+test "Presentation durations follow reordered PTS and retain last duration" {
+    provide { std.Unsafe } { provide { Io, bloodvp.com.Call } {
+        let c = empty()
+        c.count = 4; c.records = Io.alloc(0x40, 160)
+        assert c.records != 0
+        defer close(c)
+        store(c, 0, Record { offset: 0, size: 1, flags: 0, pts: 333333, duration: 166666, dts: 0 })
+        store(c, 1, Record { offset: 0, size: 1, flags: 0, pts: 833332, duration: 166666, dts: 166666 })
+        store(c, 2, Record { offset: 0, size: 1, flags: 0, pts: 499999, duration: 166666, dts: 333333 })
+        store(c, 3, Record { offset: 0, size: 1, flags: 0, pts: 666666, duration: 166666, dts: 500000 })
+        assert presentation_durations(c)
+        assert record(c, 0).duration == 166666
+        assert record(c, 2).duration == 166667
+        assert record(c, 3).duration == 166666
+        assert record(c, 1).duration == 166666
+        let duplicate = record(c, 3); duplicate.pts = 333333; store(c, 3, duplicate)
+        assert !presentation_durations(c)
+    } }
+}
+
+test "H264 bit reader bounds and emulation prevention" {
+    provide { std.Unsafe } { provide { Io, bloodvp.com.Call } {
+        let p = Io.alloc(0x40, 8)
+        assert p != 0
+        defer { let _ = Io.free(p) }
+        let data = std.ffi.MutPtr.from_raw<u8>(p)
+        data.write_at(0, 0x30)
+        let b = Bits { data: p, size: 1, at: 0, byte: 0, left: 0, zeros: 0, ok: true }
+        assert ue(mut b) == 5 && b.ok
+        data.write_at(0, 0); data.write_at(1, 0); data.write_at(2, 3); data.write_at(3, 1)
+        b = Bits { data: p, size: 4, at: 0, byte: 0, left: 0, zeros: 0, ok: true }
+        assert bits(mut b, 24) == 1 && b.ok
+        let _past_end = bit(mut b)
+        assert !b.ok
+        data.write_at(2, 0); data.write_at(3, 0)
+        b = Bits { data: p, size: 4, at: 0, byte: 0, left: 0, zeros: 0, ok: true }
+        let _unbounded = ue(mut b)
+        assert !b.ok
+    } }
+}

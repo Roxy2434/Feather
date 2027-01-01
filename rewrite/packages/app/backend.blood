@@ -1,0 +1,67 @@
+namespace feather.backend
+
+pub fn supported(id: str) -> bool { id == "blood-vp" }
+pub fn is_mpv(id: str) -> bool { id == "mpv-high" || id == "we-video" }
+pub fn is_scene(id: str) -> bool { id == "scene-local" || id == "native-scene" }
+pub fn is_we_video(id: str) -> bool { id == "we-video" || id == "native-video" }
+pub fn is_native(id: str) -> bool { id == "native-scene" || id == "native-video" }
+pub fn executable(id: str) -> str {
+    if is_native(id) { return "Feather.Native.exe" }
+    if id == "blood-vp" { "Feather.Video.exe" } else if is_mpv(id) { "Feather.Mpv.exe" } else if id == "scene-local" { "Feather.Scene.exe" } else if (id == "web-local" || id == "image-local" || id == "application-local") { "Feather.Web.exe" } else { "" }
+}
+pub fn marker(id: str) -> u64 { if id == "blood-vp" { 1u64 } else if id == "mpv-high" { 2u64 } else if id == "web-local" { 3u64 } else if id == "image-local" { 4u64 } else if id == "scene-local" { 5u64 } else if id == "we-video" { 6u64 } else if id == "application-local" { 7u64 } else if id == "native-scene" { 8u64 } else if id == "native-video" { 9u64 } else { 0u64 } }
+pub fn readiness(id: str) -> str {
+    if is_native(id) { return "native_all_outputs_first_present_returned" }
+    if id == "blood-vp" { "first_present_returned" } else if id == "application-local" { "application_owned_window_attached" } else if id == "we-video" { "we_video_decoder_and_outputs_ready" } else if id == "mpv-high" { "mpv_decoder_vo_configured_timepos_available" } else if id == "web-local" { "web_navigation_and_initial_settings" } else if id == "image-local" { "image_decoded_and_drawn" } else if id == "scene-local" { "scene_first_present_returned" } else { "unsupported" }
+}
+pub fn pause_policy(id: str) -> str {
+    if id == "native-scene" { return "hold-scene-phase" }
+    if id == "application-local" { "cooperative-pause-or-hide" } else if id == "image-local" { "retain-static-raster" } else if id == "web-local" { "web-page-freeze-ack" } else if id == "scene-local" { "hold-scene-phase" } else if is_mpv(id) { "mpv-pause-property-ack-retains-worker" } else { "hold-decoder-and-GPU-state" }
+}
+pub fn quality(id: str) -> str {
+    if id == "native-scene" { return "Feather 2D Scene, D3D11 and DXGI flip" }
+    if id == "native-video" { return "Media Foundation frame server with source PTS and DXGI flip" }
+    if id == "application-local" { "Win32 child window embedded by owned process tree" } else if id == "image-local" { "GDI+ SDR image; aspect-preserving contain, centered" } else if id == "web-local" { "local WebView2 composition" } else if id == "scene-local" { "Frame-Rust Vulkan Scene renderer" } else if id == "we-video" { "libmpv D3D11 video with WASAPI audio clock" } else if is_mpv(id) { "mpv source timestamps; framedrop=no; interpolation=no; High filters; internal swapchain unobserved" }
+    else { "source-PTS; no implicit frame skipping; BGRA8 output-size or source-size swap chain" }
+}
+pub fn dependency_error(id: str) -> str needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    if !supported(id) && id != "web-local" && id != "application-local" && id != "scene-local" && id != "image-local" && id != "we-video" { return "blood-backend-unavailable" }
+    let name = feather.win.wide(std.path.join(feather.win.exe_dir(),executable(id)))
+    let attrs = feather.process.Api.attrs(name)
+    let _ = feather.win.Api.free(name)
+    if attrs == 0xffffffff || (attrs & 0x10) != 0 { return "backend-executable-missing" }
+    if id == "we-video" {
+        let dll = feather.win.wide(std.path.join(feather.win.exe_dir(),"libmpv-2.dll"))
+        let attrs = feather.process.Api.attrs(dll)
+        let _ = feather.win.Api.free(dll)
+        if attrs == 0xffffffff || (attrs & 0x10) != 0 { return "mpv-library-not-prepared" }
+    }
+    ""
+}
+
+pub fn settings_capacity(id: str) -> u64 {
+    if id == "scene-local" { 32767 } else { feather.wallpaper.settings_capacity() }
+}
+
+pub fn settings_mapping_size(id: str) -> u32 {
+    if id == "scene-local" { 36864 } else { (4096 + settings_capacity(id)).to_u32() }
+}
+pub fn native_build() -> bool needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    dependency_error("native-video").is_empty()
+}
+pub fn catalog() -> str needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    let blood = dependency_error("blood-vp")
+    "[{\"id\":\"blood-vp\",\"default\":true,\"available\":${blood.is_empty()},\"unavailableReason\":${std.json.encode(blood)},\"readyLevel\":\"first_present_returned\"}]"
+}
+
+test "Backend registry refuses unknown IDs and keeps explicit readiness distinct" {
+    assert supported("blood-vp")
+    assert !supported("mpv-high")
+    assert !supported("auto")
+    assert !supported("scene")
+    assert executable("bad").is_empty()
+    assert marker("bad") == 0
+    assert readiness("blood-vp") != readiness("mpv-high")
+    assert executable("native-scene") == executable("native-video")
+    assert marker("native-scene") != marker("native-video")
+}

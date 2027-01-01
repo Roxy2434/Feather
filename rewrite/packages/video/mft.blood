@@ -1,0 +1,692 @@
+namespace bloodvp.mft
+
+@repr(C) @derive(Copy)
+pub struct RegisterType { major: bloodvp.com.Guid, sub: bloodvp.com.Guid }
+@repr(C) @derive(Copy)
+pub struct Luid { low: u32, high: i32 }
+@repr(C) @derive(Copy)
+pub struct OutputInfo { flags: u32, size: u32, alignment: u32 }
+@repr(C) @derive(Copy)
+pub struct Output { id: u32, sample: u64, status: u32, events: u64 }
+@repr(C) @derive(Copy)
+pub struct Area { offset_x: u32, offset_y: u32, width: i32, height: i32 }
+
+pub extern service Api {
+    fn enumerate(category: bloodvp.com.Guid, flags: u32, input: RegisterType, output: u64, attrs: u64, mut list: bloodvp.com.Out, mut count: bloodvp.com.Word) -> i32 = "MFTEnum2"
+    fn enumerate_registered(category: bloodvp.com.Guid, flags: u32, input: RegisterType, output: u64, mut list: bloodvp.com.Out, mut count: bloodvp.com.Word) -> i32 = "MFTEnumEx"
+    fn free(address: u64) = "CoTaskMemFree"
+    fn create(clsid: bloodvp.com.Guid, outer: u64, context: u32, iid: bloodvp.com.Guid, mut out: bloodvp.com.Out) -> i32 = "CoCreateInstance"
+    @indirect fn set_luid(f: u64, attrs: u64, key: bloodvp.com.Guid, mut luid: Luid, size: u32) -> i32
+    @indirect fn message(f: u64, mft: u64, msg: u32, value: u64) -> i32
+    @indirect fn stream_count(f: u64, mft: u64, mut input: bloodvp.com.Word, mut output: bloodvp.com.Word) -> i32
+    @indirect fn stream_ids(f: u64, mft: u64, ni: u32, mut i: bloodvp.com.Word, no: u32, mut o: bloodvp.com.Word) -> i32
+    @indirect fn type_set(f: u64, mft: u64, id: u32, ty: u64, flags: u32) -> i32
+    @indirect fn output_info(f: u64, mft: u64, id: u32, mut info: OutputInfo) -> i32
+    @indirect fn input(f: u64, mft: u64, id: u32, sample: u64, flags: u32) -> i32
+    @indirect fn output(f: u64, mft: u64, flags: u32, count: u32, mut buffer: Output, mut status: bloodvp.com.Word) -> i32
+    @indirect fn event_status(f: u64, event: u64, mut value: bloodvp.com.Word) -> i32
+    @indirect fn get_area(f: u64, attrs: u64, key: bloodvp.com.Guid, mut area: Area, size: u32, mut written: bloodvp.com.Word) -> i32
+}
+
+@derive(Copy)
+pub struct Decoder { obj: u64, activate: u64, generator: u64, input: u32, output: u32, async_mode: bool, low_latency_hr: i32, shape: u64, aperture: u64 }
+
+priv const NOT_ACCEPTING: u32 = 0xc00d36b5
+priv const NEED_INPUT: u32 = 0xc00d6d72
+priv const STREAM_CHANGE: u32 = 0xc00d6d61
+priv const NO_EVENTS: u32 = 0xc00d3e80
+priv const PLAYBACK_DECODERS: u32 = 0x47
+
+pub fn empty() -> Decoder { Decoder { obj: 0, activate: 0, generator: 0, input: 0, output: 0, async_mode: false, low_latency_hr: -2147467263, shape: 0, aperture: 0 } }
+
+priv fn say(obj: u64, msg: u32, arg: u64) -> i32 needs { std.Unsafe, Api } {
+    Api.message(bloodvp.com.slot(obj, 23), obj, msg, arg)
+}
+
+pub fn close(d: Decoder) needs { std.Unsafe, Api, bloodvp.com.Call, bloodvp.core.Native } {
+    if d.obj != 0 {
+        let _ = say(d.obj, 0, 0)
+        let _ = say(d.obj, 0x10000001, 0)
+        let _ = say(d.obj, 2, 0)
+    }
+    if d.activate != 0 { let _ = bloodvp.core.Native.simple(bloodvp.com.slot(d.activate, 34), d.activate) }
+    bloodvp.com.release(d.generator)
+    bloodvp.com.release(d.obj)
+    bloodvp.com.release(d.activate)
+}
+
+pub fn luid(dev: u64, mut result: Luid) -> i32 needs { std.Unsafe, bloodvp.com.Call, bloodvp.render.Gpu } {
+    let dxgi = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.query(dev, bloodvp.com.guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), mut dxgi)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(dxgi.value)
+    let a = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.out(bloodvp.com.slot(dxgi.value, 7), dxgi.value, mut a)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(a.value)
+    let desc = bloodvp.diagnostic.AdapterDesc { description: [0; 128], vendor: 0, device: 0, subsystem: 0, revision: 0, dedicated_video: 0, dedicated_system: 0, shared: 0, luid_lo: 0, luid_hi: 0 }
+    hr = bloodvp.render.Gpu.adapter_desc(bloodvp.com.slot(a.value, 8), a.value, mut desc)
+    if hr < 0 { return hr }
+    result.low = desc.luid_lo
+    result.high = desc.luid_hi
+    0
+}
+
+priv fn decoder_category() -> bloodvp.com.Guid { bloodvp.com.guid(0xd6c02d4b,0x6833,0x45b4,0x971a05a4b04bab91) }
+
+priv fn free_candidates(list: u64, count: u32) needs { std.Unsafe, Api, bloodvp.com.Call } {
+    if list == 0 { return }
+    let p = std.ffi.Ptr.from_raw<u64>(list)
+    for i in 0..count.to_u64() { bloodvp.com.release(p.read_at(i)) }
+    Api.free(list)
+}
+
+priv fn vp9_registered() -> bool needs { std.Unsafe, Api, bloodvp.com.Call } {
+    let input = RegisterType { major: bloodvp.demux.video(), sub: bloodvp.demux.vp9() }
+    let list = bloodvp.com.Out { value: 0 }
+    let count = bloodvp.com.Word { value: 0 }
+    let hr = Api.enumerate_registered(decoder_category(),PLAYBACK_DECODERS,input,0,mut list,mut count)
+    defer free_candidates(list.value,count.value)
+    hr >= 0 && count.value != 0
+}
+
+pub fn bind(dev: u64, manager: u64, ty: u64, format: u32, mut d: Decoder) -> i32 needs { std.Unsafe, Api, bloodvp.core.Native, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = Luid { low: 0, high: 0 }
+    let hr = luid(dev, mut id)
+    if hr < 0 { return hr }
+    let attrs = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.media.Mf.attributes(mut attrs, 1)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(attrs.value)
+    hr = Api.set_luid(bloodvp.com.slot(attrs.value, 26), attrs.value, bloodvp.com.guid(0x1d39518c, 0xe220, 0x4da8, 0xa07fba172552d6b1), mut id, 8)
+    if hr < 0 { return hr }
+    let category = decoder_category()
+    let reg = RegisterType { major: bloodvp.demux.video(), sub: bloodvp.demux.codec(format) }
+    let list = bloodvp.com.Out { value: 0 }
+    let count = bloodvp.com.Word { value: 0 }
+    hr = Api.enumerate(category, 4, reg, 0, attrs.value, mut list, mut count)
+    std.sys.Stdio.write_out("mft_enum hardware_only=1 adapter_luid_high=${id.high} adapter_luid_low=${id.low} candidates=${count.value} HRESULT=${hr}\n")?
+    if hr < 0 { return hr }
+    if try_candidates(list.value,count.value,manager,ty,mut d)? { return 0 }
+    if format == bloodvp.demux.WEBM {
+        list.value = 0; count.value = 0
+        // Some Windows VP9 decoder registrations are not adapter-scoped.
+        // Negotiate D3D11 and verify each returned surface as for vendor MFTs.
+        hr = Api.enumerate_registered(category,PLAYBACK_DECODERS,reg,0,mut list,mut count)
+        std.sys.Stdio.write_out("mft_enum codec=VP9 hardware_only=0 candidates=${count.value} HRESULT=${hr}\n")?
+        if hr < 0 { return hr }
+        return if try_candidates(list.value,count.value,manager,ty,mut d)? { 0i32 } else { 1i32 }
+    }
+    // The inbox synchronous decoder is not a hardware-registered vendor MFT.
+    // Admit it only as a DXVA candidate. Every output must be a D3D11 decoder
+    // surface; benchmark acceptance additionally requires VideoDecode activity.
+    let obj = bloodvp.com.Out { value: 0 }
+    hr = Api.create(bloodvp.com.guid(0x62ce7e72, 0x4c71, 0x4d20, 0xb15d452831a87d9d), 0, 1, bloodvp.com.guid(0xbf94c121, 0x5b05, 0x4e6f, 0x8000ba598961414d), mut obj)
+    if hr < 0 { return 1 }
+    let candidate = empty()
+    candidate.obj = obj.value
+    hr = negotiate(manager, ty, true, mut candidate)
+    std.sys.Stdio.write_out("mft_candidate class=MS_H264_DXVA hardware_registered=0 async=${candidate.async_mode} low_latency_hint_hr=${candidate.low_latency_hr} HRESULT=${hr}\n")?
+    if hr < 0 { close(candidate); return 1 }
+    d = candidate
+    0
+}
+
+priv fn try_candidates(list: u64, count: u32, manager: u64, ty: u64, mut d: Decoder) -> bool needs { std.Unsafe, Api, bloodvp.core.Native, bloodvp.com.Call, std.sys.Stdio } fails { std.sys.IoError } {
+    defer free_candidates(list,count)
+    for i in 0..count.to_u64() {
+        let a = std.ffi.Ptr.from_raw<u64>(list).read_at(i)
+        let hardware_url = bloodvp.com.Word { value: 0 }
+        let url_hr = bloodvp.com.Call.get_word(bloodvp.com.slot(a, 11), a, bloodvp.com.guid(0x2fb866ac, 0xb078, 0x4942, 0xab6c003d05cda674), mut hardware_url)
+        let obj = bloodvp.com.Out { value: 0 }
+        let hr = bloodvp.com.Call.qi(bloodvp.com.slot(a, 33), a, bloodvp.com.guid(0xbf94c121, 0x5b05, 0x4e6f, 0x8000ba598961414d), mut obj)
+        let candidate = empty()
+        if hr >= 0 {
+            candidate.obj = obj.value
+            let _ = bloodvp.com.Call.drop_ref(bloodvp.com.slot(a, 1), a)
+            candidate.activate = a
+            hr = negotiate(manager, ty, false, mut candidate)
+        }
+        std.sys.Stdio.write_out("mft_candidate index=${i} async=${candidate.async_mode} hardware_url_length=${hardware_url.value} hardware_url_hr=${url_hr} HRESULT=${hr}\n")?
+        if hr >= 0 {
+            d = candidate
+            return true
+        }
+        close(candidate)
+    }
+    false
+}
+
+priv fn negotiate(manager: u64, ty: u64, low_latency: bool, mut d: Decoder) -> i32 needs { std.Unsafe, Api, bloodvp.com.Call } {
+    let obj = d.obj
+    let attr = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.Call.out(bloodvp.com.slot(obj, 8), obj, mut attr)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(attr.value)
+    if bloodvp.demux.word(attr.value, bloodvp.com.guid(0x206b4fc8, 0xfcf9, 0x4c51, 0xafe39764369e33a0)) == 0 { return -2147467263 }
+    d.async_mode = bloodvp.demux.word(attr.value, bloodvp.com.guid(0xf81a699a, 0x649a, 0x497d, 0x8c7329f8fed6ad7a)) != 0
+    // MF_LOW_LATENCY is advisory on the tested inbox H.264 decoder. Do not
+    // change buffering policy for vendor MFTs, or fail if the hint is rejected.
+    if low_latency && !d.async_mode {
+        d.low_latency_hr = bloodvp.com.Call.set_word(bloodvp.com.slot(attr.value, 21), attr.value, bloodvp.com.guid(0x9c27891a, 0xed7a, 0x40e1, 0x88e8b22727a024ee), 1)
+    }
+    if d.async_mode {
+        hr = bloodvp.com.Call.set_word(bloodvp.com.slot(attr.value, 21), attr.value, bloodvp.com.guid(0xe5666d6b, 0x3422, 0x4eb6, 0xa421da7db1f8e207), 1)
+        if hr < 0 { return hr }
+        let ev = bloodvp.com.Out { value: 0 }
+        hr = bloodvp.com.query(obj, bloodvp.com.guid(0x2cd0bd52, 0xbcd5, 0x4b89, 0xb62ceadc0c031e7d), mut ev)
+        if hr < 0 { return hr }
+        d.generator = ev.value
+    }
+    let ni = bloodvp.com.Word { value: 0 }
+    let no = bloodvp.com.Word { value: 0 }
+    hr = Api.stream_count(bloodvp.com.slot(obj, 4), obj, mut ni, mut no)
+    if hr < 0 { return hr }
+    if ni.value != 1 || no.value != 1 { return -2147467263 }
+    let i = bloodvp.com.Word { value: 0 }
+    let o = bloodvp.com.Word { value: 0 }
+    hr = Api.stream_ids(bloodvp.com.slot(obj, 5), obj, 1, mut i, 1, mut o)
+    if hr < 0 && hr != -2147467263 { return hr }
+    d.input = i.value
+    d.output = o.value
+    hr = say(obj, 2, manager)
+    if hr < 0 { return hr }
+    hr = Api.type_set(bloodvp.com.slot(obj, 15), obj, d.input, ty, 0)
+    if hr < 0 { return hr }
+    hr = choose_output(mut d)
+    if hr < 0 { return hr }
+    hr = say(obj, 0x10000000, 0)
+    if hr < 0 { return hr }
+    say(obj, 0x10000003, 0)
+}
+
+priv fn choose_output(mut d: Decoder) -> i32 needs { std.Unsafe, Api, bloodvp.com.Call } {
+    let obj = d.obj
+    for i in 0..128 {
+        let ty = bloodvp.com.Out { value: 0 }
+        let hr = bloodvp.com.Call.native_type(bloodvp.com.slot(obj, 14), obj, d.output, i.to_u32(), mut ty)
+        if hr < 0 { return hr }
+        defer bloodvp.com.release(ty.value)
+        if !bloodvp.demux.match_subtype(ty.value, bloodvp.demux.nv12()) { continue }
+        hr = Api.type_set(bloodvp.com.slot(obj, 16), obj, d.output, ty.value, 0)
+        if hr < 0 { continue }
+        let info = OutputInfo { flags: 0, size: 0, alignment: 0 }
+        hr = Api.output_info(bloodvp.com.slot(obj, 7), obj, d.output, mut info)
+        if hr < 0 { return hr }
+        // This core accepts only MFT-owned surfaces, never client CPU buffers.
+        if (info.flags & 0x300) == 0 { return -2147467263 }
+        d.shape = bloodvp.demux.dim(ty.value)
+        d.aperture = d.shape
+        let area = Area { offset_x: 0, offset_y: 0, width: 0, height: 0 }
+        let written = bloodvp.com.Word { value: 0 }
+        hr = Api.get_area(bloodvp.com.slot(ty.value, 15), ty.value, bloodvp.com.guid(0xd7388766, 0x18fe, 0x48c6, 0xa177ee894867c8c4), mut area, 16, mut written)
+        if hr < 0 {
+            hr = Api.get_area(bloodvp.com.slot(ty.value, 15), ty.value, bloodvp.com.guid(0x66758743, 0x7e5f, 0x400d, 0x980aaa8596c85696), mut area, 16, mut written)
+        }
+        if hr >= 0 {
+            if written.value != 16 || area.offset_x != 0 || area.offset_y != 0 || area.width <= 0 || area.height <= 0 { return -2147467263 }
+            d.aperture = (area.width.to_u64() << 32) | area.height.to_u64()
+        }
+        return 0
+    }
+    -2147467263
+}
+
+test "Win64 MFT ABI layouts" {
+    assert std.mem.size_of<RegisterType>() == 32
+    assert std.mem.size_of<Luid>() == 8
+    assert std.mem.size_of<OutputInfo>() == 12
+    assert std.mem.size_of<Output>() == 32
+    assert std.mem.align_of<Output>() == 8
+    assert std.mem.size_of<Area>() == 16
+}
+
+priv const RESTART_NATIVE_SOURCE: u32 = 91
+
+pub fn run(path: u64, mode: u32, capture: u64) -> u32 needs { bloodvp.packet.Io, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.callback.Events, std.Unsafe, Api, bloodvp.core.Native, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    let format = bloodvp.demux.container(path)
+    let checkpoint = if mode == 12 { bloodvp.desktop.checkpoint(capture) } else { 0u64 }
+    let result = run_attempt(path,mode,capture,format,checkpoint)?
+    if result != RESTART_NATIVE_SOURCE { return result }
+    bloodvp.desktop.restored(capture,2)
+    std.sys.Stdio.write_out("native_checkpoint_reset document=${bloodvp.demux.doc_type(format)} requested_pts=${checkpoint} reason=seek-or-preroll-unproved\n")?
+    run_attempt(path,mode,capture,format,0)?
+}
+
+priv fn run_attempt(path: u64, mode: u32, capture: u64, format: u32, checkpoint: u64) -> u32 needs { bloodvp.packet.Io, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.callback.Events, std.Unsafe, Api, bloodvp.core.Native, bloodvp.media.Mf, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    let native = format != bloodvp.demux.MP4
+    let webm = format == bloodvp.demux.WEBM
+    if native && !bloodvp.matroska.file_matches(path,bloodvp.demux.doc_type(format)) { return bloodvp.core.report_error("ebml_document_type",-2147024809,24)? }
+    let reader = bloodvp.com.Out { value: 0 }
+    let ty = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.demux.open(path,bloodvp.demux.codec(format),mut reader,mut ty)
+    defer bloodvp.com.release(ty.value)
+    defer bloodvp.com.release(reader.value)
+    if hr != 0 { return bloodvp.core.report_error("compressed_reader_open", hr, if hr == 1 { 24 } else { 21 })? }
+    if native || mode == 12 || mode == 13 {
+        let audio = bloodvp.com.Out { value: 0 }
+        let audio_hr = bloodvp.com.Call.native_type(bloodvp.com.slot(reader.value,5),reader.value,0xfffffffd,0,mut audio)
+        bloodvp.com.release(audio.value)
+        if audio_hr >= 0 { return bloodvp.core.report_error("audio_unsupported", -2147467263,24)? }
+        if native && audio_hr.to_u32() != 0xc00d36b3 { return bloodvp.core.report_error("native_audio_probe",audio_hr,24)? }
+    }
+    bloodvp.core.mark("demux_ready")?
+    bloodvp.demux.describe(ty.value,format)?
+    let packets = bloodvp.packet.empty()
+    defer bloodvp.packet.close(packets)
+    let bounded = false
+    if native {
+        let bits = bloodvp.com.Word { value: 0 }
+        if webm {
+            if !bloodvp.matroska.supported_size(bloodvp.demux.dim(ty.value)) || bloodvp.core_present.color(ty.value) == 0xffffffff {
+                return bloodvp.core.report_error("webm_video_type",-2147467263,24)?
+            }
+        } else if !bloodvp.matroska.h264_color(ty.value,mut bits) {
+            return bloodvp.core.report_error("matroska_video_profile",-2147467263,24)?
+        }
+        if webm || mode == 13 {
+            let first = bloodvp.com.Time { value: 0 }
+            if !bloodvp.matroska.first_packet(reader.value,ty.value,format,mut first,mut bits) ||
+               bloodvp.playback.seek(reader.value,0) < 0 {
+                return bloodvp.core.report_error("native_start_or_rewind",-2147467263,24)?
+            }
+            if mode == 13 {
+                let rewound = bloodvp.com.Time { value: 0 }
+                let rewound_color = bloodvp.com.Word { value: bits.value }
+                if !bloodvp.matroska.first_packet(reader.value,ty.value,format,mut rewound,mut rewound_color) ||
+                   first.value != rewound.value || bits.value != rewound_color.value {
+                    return bloodvp.core.report_error("native_start_or_rewind",-2147467263,24)?
+                }
+            }
+        }
+        packets.color = bits.value
+        std.sys.Stdio.write_out("packet_reader=MF_EBML document=${bloodvp.demux.doc_type(format)} compressed=true\n")?
+    } else {
+        bounded = bloodvp.packet.open(path, ty.value, bloodvp.demux.dim(ty.value), mut packets)
+        std.sys.Stdio.write_out("packet_reader=BOUNDED_MP4 active=${bounded} samples=${packets.count} metadata_bytes=${packets.count.to_u64() * 40} max_packet=${packets.max_packet}\n")?
+        if (mode == 12 || mode == 13) && !bounded { return bloodvp.core.report_error("unsupported_sps_or_mp4_layout", -2147467263,24)? }
+    }
+
+    if mode == 13 {
+        if bloodvp.core_present.color(ty.value) == 0xffffffff { return bloodvp.core.report_error("unsupported_color", -2147467263,24)? }
+        if webm && !vp9_registered() {
+            std.sys.Stdio.write_out("UNSUPPORTED stage=vp9_decoder_unavailable\n")?
+            return 88
+        }
+        std.sys.Stdio.write_out("validation=PASSED scope=container-codec-color-audio-no-GPU source_unchanged=1\n")?
+        return 0
+    }
+    if bounded {
+        // The packet cursor supplies every sample and rewinds independently.
+        // Keep the media type we own, but retire the unused MF source reader.
+        bloodvp.com.release(reader.value)
+        reader.value = 0
+        bloodvp.core.mark("unused_mf_source_reader_released")?
+    }
+    let restore_pts = 0i64
+    if checkpoint > 0 {
+        if native {
+            if checkpoint > 0x7fffffffffffffff || bloodvp.playback.seek(reader.value,checkpoint.to_i64()) < 0 { return RESTART_NATIVE_SOURCE }
+            restore_pts = checkpoint.to_i64()
+        } else {
+            let accepted = checkpoint <= 0x7fffffffffffffff && bloodvp.packet.restore(mut packets,checkpoint.to_i64())
+            if accepted { restore_pts = checkpoint.to_i64() }
+            bloodvp.desktop.restored(capture,if accepted { 1 } else { 2 })
+            std.sys.Stdio.write_out("desktop_checkpoint pts=${checkpoint} packet=${packets.index} accepted=${accepted}\n")?
+        }
+    }
+    let dev = bloodvp.com.Out { value: 0 }
+    let ctx = bloodvp.com.Out { value: 0 }
+    let level = bloodvp.com.Word { value: 0 }
+    let adapter = if mode == 12 { bloodvp.monitor.adapter(capture,bloodvp.desktop.Api.monitor_from_point(0,1)) } else { 0u64 }
+    defer bloodvp.com.release(adapter)
+    hr = bloodvp.media.Mf.d3d_device(adapter, if adapter == 0 { 1u32 } else { 0u32 }, 0, 0x820, 0, 0, 7, mut dev, mut level, mut ctx)
+    if adapter != 0 && hr < 0 && !bloodvp.gpu_fault.known_loss(hr) {
+        std.sys.Stdio.write_out("adapter_selection=default_fallback create_hresult=${hr}\n")?
+        bloodvp.com.release(dev.value); dev.value = 0
+        bloodvp.com.release(ctx.value); ctx.value = 0
+        hr = bloodvp.media.Mf.d3d_device(0, 1, 0, 0x820, 0, 0, 7, mut dev, mut level, mut ctx)
+    } else if mode == 12 {
+        std.sys.Stdio.write_out("adapter_selection=${if adapter != 0 { "output" } else { "default_no_output_match" }}\n")?
+    }
+    if hr < 0 { return bloodvp.gpu_fault.fail("D3D11CreateDevice",8,hr,24,0,if mode == 12 { capture } else { 0 })? }
+    defer bloodvp.com.release(dev.value)
+    defer bloodvp.com.release(ctx.value)
+    bloodvp.diagnostic.adapter(dev.value)?
+    if mode == 12 {
+        let id = Luid { low: 0, high: 0 }
+        if luid(dev.value,mut id) >= 0 { bloodvp.desktop.adapter_luid(capture,id.low,id.high) }
+    }
+    let mt = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.query(dev.value, bloodvp.com.guid(0x9b7e4e00, 0x342c, 0x4106, 0xa19f4f2704f689f0), mut mt)
+    if hr < 0 { return bloodvp.core.report_error("ID3D10Multithread", hr, 24)? }
+    let _ = bloodvp.com.Call.set_bool(bloodvp.com.slot(mt.value, 5), mt.value, 1)
+    bloodvp.com.release(mt.value)
+    let manager = bloodvp.com.Out { value: 0 }
+    let token = bloodvp.com.Word { value: 0 }
+    hr = bloodvp.media.Mf.dxgi_manager(mut token, mut manager)
+    if hr < 0 { return bloodvp.core.report_error("MFCreateDXGIDeviceManager", hr, 21)? }
+    defer bloodvp.com.release(manager.value)
+    hr = bloodvp.com.Call.reset_device(bloodvp.com.slot(manager.value, 7), manager.value, dev.value, token.value)
+    if hr < 0 { return bloodvp.gpu_fault.fail("ResetDevice",8,hr,21,dev.value,if mode == 12 { capture } else { 0 })? }
+    bloodvp.core.mark("d3d_manager_ready")?
+    let decoder = empty()
+    hr = bind(dev.value, manager.value, ty.value, format, mut decoder)?
+    defer close(decoder)
+    if hr != 0 { return bloodvp.gpu_fault.fail("hardware_mft_negotiation",8,hr,if hr == 1 { 24 } else { 21 },dev.value,if mode == 12 { capture } else { 0 })? }
+    bloodvp.core.mark("hardware_mft_ready")?
+    decode(reader.value, ty.value, dev.value, ctx.value, mode, capture, restore_pts, format, mut packets, mut decoder)?
+}
+
+priv fn decode(reader: u64, ty: u64, dev: u64, ctx: u64, mode: u32, capture: u64, checkpoint: i64, format: u32, mut packets: bloodvp.packet.Cursor, mut d: Decoder) -> u32 needs { bloodvp.media.Mf, bloodvp.packet.Io, bloodvp.core_present.Timing, bloodvp.playback.Seek, bloodvp.callback.Events, std.Unsafe, Api, bloodvp.core.Native, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    let native = format != bloodvp.demux.MP4
+    let webm = format == bloodvp.demux.WEBM
+    let p = bloodvp.core_present.empty()
+    defer bloodvp.core_present.close(p)
+    let image = Surface { tex: 0, slice: 0 }
+    let checked = SurfaceCheck { texture: 0, shape: 0, array_size: 0 }
+    defer bloodvp.com.release(checked.texture)
+    let repeat_count = if mode == 6 { 1u32 } else if mode == 11 { 3u32 } else { 0u32 }
+    let continuous = mode == 10 || mode == 12
+    let trace = mode == 8 || mode == 11
+    let epoch = 0u32
+    let epoch_frames = 0u64
+    let first_qpc = 0i64
+    let first_return = 0i64
+    let last_duration = 0i64
+    let loop_first_output = 0i64
+    let loop_duration = 0i64
+    let staged = false
+    let lifecycle_paused = false
+    let staged_pts = 0i64
+    let staged_duration = 0i64
+    let staged_timing = bloodvp.core_present.DrawTiming { start: 0, elapsed_us: 0 }
+    let eof_complete = false
+    let pending = bloodvp.com.Out { value: 0 }
+    defer bloodvp.com.release(pending.value)
+    let eof = false
+    let draining = false
+    let count = 0u64
+    let input_count = 0u64
+    let last = -9223372036854775807i64
+    let restore_pts = checkpoint
+    let desktop = if mode == 12 { capture } else { 0u64 }
+    let progress = bloodvp.win.Api.tick()
+    let input_credit = !d.async_mode
+    loop {
+        let shift = bloodvp.com.Time { value: 0 }
+        if mode == 12 && p.window == 0 && bloodvp.desktop.stop_requested(capture) { p.stopped = true; break }
+        if mode == 12 && p.window != 0 {
+            let action = bloodvp.desktop.control(p.window,p.desktop,dev,false,mut shift)
+            if action == 1 { p.stopped = true; break }
+            if action < 0 { return bloodvp.gpu_fault.fail("desktop_pause_poll",7,action,21,dev,desktop)? }
+            if shift.value != 0 { p.base += shift.value; p.prev_return = 0; progress = bloodvp.win.Api.tick() }
+        }
+        let hr = bloodvp.gpu_fault.reason(dev)
+        if hr < 0 { return bloodvp.gpu_fault.fail("GetDeviceRemovedReason",9,hr,21,dev,desktop)? }
+        if bloodvp.win.Api.tick() - progress > 5000 { return bloodvp.gpu_fault.fail("mft_no_progress",1,-2147023436,21,dev,desktop)? }
+        let have_output = !d.async_mode
+        if d.async_mode {
+            let ev = bloodvp.com.Out { value: 0 }
+            hr = bloodvp.com.Call.indexed_out(bloodvp.com.slot(d.generator, 3), d.generator, 1, mut ev)
+            if hr.to_u32() == NO_EVENTS {
+                bloodvp.render.Gpu.sleep(1)
+                continue
+            }
+            if hr < 0 { return bloodvp.gpu_fault.fail("GetEvent",1,hr,21,dev,desktop)? }
+            defer bloodvp.com.release(ev.value)
+            let kind = bloodvp.com.Word { value: 0 }
+            let status = bloodvp.com.Word { value: 0 }
+            hr = bloodvp.com.Call.subresource(bloodvp.com.slot(ev.value, 33), ev.value, mut kind)
+            if hr < 0 { return bloodvp.gpu_fault.fail("GetEventType",1,hr,21,dev,desktop)? }
+            hr = Api.event_status(bloodvp.com.slot(ev.value, 35), ev.value, mut status)
+            if hr < 0 || status.value.to_i32() < 0 { return bloodvp.gpu_fault.fail("GetEventStatus",1,if hr < 0 { hr } else { status.value.to_i32() },21,dev,desktop)? }
+            if kind.value == 603 && draining {
+                if native && restore_pts != 0 { return RESTART_NATIVE_SOURCE }
+                if !continuous && epoch >= repeat_count { eof_complete = true; break }
+                if epoch_frames == 0 { return bloodvp.core.report_error("empty_epoch", -2147467259, 21)? }
+                loop_duration = last_duration
+                hr = loop_reader(reader, mut packets, d, repeat_count != 0)?
+                if hr != 0 { return bloodvp.core.report_error("loop_restart", hr, 21)? }
+                epoch += 1; epoch_frames = 0; eof = false; draining = false
+                last = -9223372036854775807i64; progress = bloodvp.win.Api.tick()
+                continue
+            }
+            if kind.value == 601 && !draining {
+                let stream = bloodvp.demux.word(ev.value, bloodvp.com.guid(0xf29c2cca, 0x7ae6, 0x42d2, 0xb284bf837cc874e2))
+                if stream != d.input { return bloodvp.core.report_error("event_input_stream", -2147024809, 21)? }
+                input_credit = true
+            }
+            if kind.value == 602 { have_output = true }
+        }
+        if have_output {
+            let output = Output { id: d.output, sample: 0, status: 0, events: 0 }
+            let status = bloodvp.com.Word { value: 0 }
+            hr = Api.output(bloodvp.com.slot(d.obj, 25), d.obj, 0, 1, mut output, mut status)
+            defer bloodvp.com.release(output.events)
+            defer bloodvp.com.release(output.sample)
+            if hr.to_u32() == STREAM_CHANGE {
+                hr = choose_output(mut d)
+                if hr < 0 { return bloodvp.gpu_fault.fail("renegotiate_nv12",3,hr,24,dev,desktop)? }
+                bloodvp.core.mark("output_type_changed")?
+                progress = bloodvp.win.Api.tick()
+                continue
+            }
+            if hr.to_u32() == NEED_INPUT && !d.async_mode {
+                if draining {
+                    if native && restore_pts != 0 { return RESTART_NATIVE_SOURCE }
+                    if !continuous && epoch >= repeat_count { eof_complete = true; break }
+                    if epoch_frames == 0 { return bloodvp.core.report_error("empty_epoch", -2147467259, 21)? }
+                    loop_duration = last_duration
+                    hr = loop_reader(reader, mut packets, d, repeat_count != 0)?
+                    if hr != 0 { return bloodvp.core.report_error("loop_restart", hr, 21)? }
+                    epoch += 1; epoch_frames = 0; eof = false; draining = false
+                    last = -9223372036854775807i64; progress = bloodvp.win.Api.tick()
+                }
+                input_credit = true
+            } else {
+                if hr < 0 { return bloodvp.gpu_fault.fail("ProcessOutput",3,hr,21,dev,desktop)? }
+                if output.sample != 0 {
+                    let pts = bloodvp.com.Time { value: 0 }
+                    hr = bloodvp.core.Native.sample_time(bloodvp.com.slot(output.sample, 35), output.sample, mut pts)
+                    if hr < 0 || pts.value < last { return bloodvp.core.report_error("output_pts_order", hr, 21)? }
+                    if restore_pts != 0 && pts.value < restore_pts {
+                        last = pts.value
+                        progress = bloodvp.win.Api.tick()
+                        continue
+                    }
+                    if restore_pts != 0 {
+                        if native {
+                            if pts.value != restore_pts { return RESTART_NATIVE_SOURCE }
+                            bloodvp.desktop.restored(capture,1)
+                            std.sys.Stdio.write_out("native_checkpoint document=${bloodvp.demux.doc_type(format)} pts=${restore_pts} preroll_packets=${input_count} accepted=true\n")?
+                        } else if pts.value != restore_pts { bloodvp.desktop.restored(capture,2) }
+                        restore_pts = 0
+                    }
+                    image.tex = 0
+                    hr = surface(output.sample, dev, d.shape, count, epoch, pts.value, mut image, mut checked)?
+                    defer bloodvp.com.release(image.tex)
+                    if hr < 0 { return bloodvp.gpu_fault.fail("output_gpu_nv12",3,hr,if hr == -2147467263 { 24 } else { 21 },dev,desktop)? }
+                    if count == 0 { first_qpc = bloodvp.core.clock() }
+                    if repeat_count != 0 && epoch != 0 && epoch_frames == 0 { loop_first_output = bloodvp.core.clock() }
+                    last = pts.value
+                    let duration = bloodvp.com.Time { value: 0 }
+                    hr = bloodvp.demux.duration(output.sample, mut duration)
+                    if hr < 0 || duration.value <= 0 { return bloodvp.core.report_error("output_duration", hr, 21)? }
+                    last_duration = duration.value
+                    count += 1
+                    epoch_frames += 1
+                    if count == 1 && mode >= 2 {
+                        std.sys.Stdio.write_out("mft_output coded=${d.shape >> 32}x${d.shape & 0xffffffff} aperture=${d.aperture >> 32}x${d.aperture & 0xffffffff}\n")?
+                    }
+                    if mode >= 3 {
+                        if d.aperture != bloodvp.demux.dim(ty) { return bloodvp.core.report_error("output_shape_changed", -2147024809, 24)? }
+                        if p.plan.swap == 0 {
+                            hr = bloodvp.core_present.start(mut p, dev, ctx, ty, mode == 7 || continuous, if mode == 12 { capture } else { 0 }, if mode == 12 || native { packets.color } else { 0 })?
+                            if hr < 0 { return bloodvp.gpu_fault.fail("vp_init",5,hr,24,dev,desktop)? }
+                        }
+                        if mode == 6 && !lifecycle_paused && p.count == 3 {
+                            lifecycle_paused = true
+                            hr = bloodvp.core_present.pause(mut p)?
+                            if hr != 0 { return bloodvp.core.report_error("lifecycle_pause", hr, 21)? }
+                        }
+                        // During the final drain, draw ahead into the current back buffer.
+                        // Leave its PTS unchanged. At the next output, flip the staged buffer
+                        // before touching the new back buffer. No decoder sample is retained.
+                        if staged {
+                            hr = bloodvp.core_present.present_frame(mut p, staged_pts, staged_duration, staged_timing, trace)?
+                            if hr < 0 { return bloodvp.gpu_fault.fail(bloodvp.gpu_fault.frame_stage(p.failure_phase),p.failure_phase,hr,21,dev,desktop)? }
+                            if p.stopped { break }
+                            staged = false
+                        }
+                        if epoch != 0 && epoch_frames == 1 {
+                            let previous = p.prev_return
+                            bloodvp.core_present.next_epoch(mut p, loop_duration)
+                            if repeat_count != 0 {
+                                std.sys.Stdio.write_out("loop_timing epoch=${epoch} previous_present_qpc=${previous}\n")?
+                            }
+                        }
+                        if draining && (continuous || epoch < repeat_count) && !d.async_mode && d.low_latency_hr >= 0 {
+                            hr = bloodvp.core_present.render_frame(mut p, dev, ctx, image.tex, image.slice, false, 0, mut staged_timing)?
+                            if hr < 0 { return bloodvp.gpu_fault.fail(bloodvp.gpu_fault.frame_stage(p.failure_phase),p.failure_phase,hr,21,dev,desktop)? }
+                            staged = true
+                            staged_pts = pts.value
+                            staged_duration = duration.value
+                            progress = bloodvp.win.Api.tick()
+                            continue
+                        }
+                        hr = bloodvp.core_present.frame(mut p, dev, ctx, image.tex, image.slice, pts.value, duration.value, mode == 5, capture, trace)?
+                        if hr < 0 { return bloodvp.gpu_fault.fail(bloodvp.gpu_fault.frame_stage(p.failure_phase),p.failure_phase,hr,21,dev,desktop)? }
+                        if p.stopped { break }
+                        if p.count == 1 { first_return = bloodvp.core.clock() }
+                        if mode == 5 || (repeat_count != 0 && epoch == repeat_count && epoch_frames == 12) { break }
+                    }
+                    progress = bloodvp.win.Api.tick()
+                }
+                if !d.async_mode { continue }
+            }
+        }
+        if !input_credit || draining { continue }
+        while pending.value == 0 && !eof {
+            let flags = bloodvp.com.Word { value: 0 }
+            let pts = bloodvp.com.Time { value: 0 }
+            hr = if packets.file != 0 { bloodvp.packet.read(mut packets, mut flags, mut pts, mut pending) } else { bloodvp.demux.read(reader, mut flags, mut pts, mut pending) }
+            if hr < 0 || (flags.value & 1) != 0 { return bloodvp.core.report_error("demux_read", hr, 21)? }
+            if (flags.value & 0x34) != 0 && (native || epoch_frames != 0) { return bloodvp.core.report_error("demux_type_changed", hr, 24)? }
+            eof = (flags.value & 2) != 0
+            if bloodvp.win.Api.tick() - progress > 5000 { return bloodvp.core.report_error("demux_no_progress", -2147023436, 21)? }
+        }
+        if pending.value != 0 {
+            if native && restore_pts != 0 && input_count >= 600 { return RESTART_NATIVE_SOURCE }
+            if native && !bloodvp.matroska.packet_fits(pending.value) { return bloodvp.core.report_error("native_packet_size",-2147024809,24)? }
+            let t = bloodvp.com.Time { value: 0 }
+            hr = bloodvp.core.Native.sample_time(bloodvp.com.slot(pending.value, 35), pending.value, mut t)
+            if hr < 0 { return bloodvp.core.report_error("input_timestamp", hr, 21)? }
+            hr = bloodvp.demux.duration(pending.value, mut t)
+            if hr < 0 || t.value <= 0 { return bloodvp.core.report_error("input_duration", hr, 21)? }
+            if webm {
+                let color = bloodvp.vp9.sample_color(pending.value,bloodvp.demux.dim(ty),input_count == 0)
+                if color != 0 && color != packets.color { return bloodvp.core.report_error("vp9_packet_profile",-2147024809,24)? }
+            } else if input_count == 0 && !bloodvp.demux.annex_b(pending.value) {
+                return bloodvp.core.report_error("expected_mf_h264_annex_b", -2147024809, 24)?
+            }
+            hr = Api.input(bloodvp.com.slot(d.obj, 24), d.obj, d.input, pending.value, 0)
+            input_credit = false
+            if hr.to_u32() == NOT_ACCEPTING && !d.async_mode { continue }
+            if hr < 0 { return bloodvp.gpu_fault.fail("ProcessInput",2,hr,21,dev,desktop)? }
+            input_count += 1
+            bloodvp.com.release(pending.value)
+            pending.value = 0
+            progress = bloodvp.win.Api.tick()
+            if !eof { continue }
+        }
+        if eof {
+            hr = say(d.obj, 0x10000002, d.input.to_u64())
+            if hr < 0 { return bloodvp.gpu_fault.fail("notify_eof",2,hr,21,dev,desktop)? }
+            hr = say(d.obj, 1, 0)
+            if hr < 0 { return bloodvp.gpu_fault.fail("drain",2,hr,21,dev,desktop)? }
+            draining = true
+            input_credit = false
+            progress = bloodvp.win.Api.tick()
+        }
+    }
+    let stop = bloodvp.core.clock()
+    std.sys.Stdio.write_out("decode eof=${eof_complete} input=${input_count} decoded=${count} last_pts=${last} first_qpc=${first_qpc} end_qpc=${stop} displayed=NOT_RUN\n")?
+    if mode >= 3 {
+        std.sys.Stdio.write_out("gpu_retirement ready_before_wait=${p.fence_ready} explicit_waits=${p.fence_waits} max_in_flight=1\n")?
+        std.sys.Stdio.write_out("vp submitted=${p.count} present_returned=${p.count} status_nonzero=${p.nonzero} late_half_frame=${p.late} gap_gt_1p5x=${p.gaps} max_gap_us=${p.max_gap} max_blt_wait_us=${p.max_gpu_us} first_return_qpc=${first_return} last_return_qpc=${p.prev_return} loops=${epoch} loop_gap_us=${p.loop_gap_us} loop_gap_samples=${p.loop_gaps.count} loop_gap_min_us=${p.loop_gaps.minimum} loop_gap_max_us=${p.loop_gaps.maximum} loop_gap_sum_us=${p.loop_gaps.sum} loop_gap_over_1p5x=${p.loop_gaps.over_target} user_stop=${p.stopped} displayed=NOT_RUN\n")?
+    }
+    if repeat_count != 0 {
+        let partial = mode == 11 && eof_complete && epoch_frames != 0 && epoch_frames < 12
+        if epoch != repeat_count || (epoch_frames != 12 && !partial) { return 21 }
+        std.sys.Stdio.write_out("loop_timing first_output_qpc=${loop_first_output}\n")?
+    }
+    if count == 0 { 21 } else { 0 }
+}
+
+@derive(Copy)
+priv struct Surface { tex: u64, slice: u32 }
+
+// D3D11 texture descriptors and owning device are immutable. Key the proof by
+// an owned texture reference plus negotiated shape, never by a recycled address.
+@derive(Copy)
+priv struct SurfaceCheck { texture: u64, shape: u64, array_size: u32 }
+
+priv fn surface(sample: u64, dev: u64, shape: u64, frame: u64, epoch: u32, pts: i64, mut image: Surface, mut checked: SurfaceCheck) -> i32 needs { std.Unsafe, bloodvp.core.Native, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.win.Api, bloodvp.desktop.Api, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.Call.indexed_out(bloodvp.com.slot(sample, 40), sample, 0, mut buf)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(buf.value)
+    let dxgi = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.query(buf.value, bloodvp.com.guid(0xe7174cfa, 0x1c9e, 0x48b1, 0x8866626226bfc258), mut dxgi)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(dxgi.value)
+    let tex = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.qi(bloodvp.com.slot(dxgi.value, 3), dxgi.value, bloodvp.com.guid(0x6f15aaf2, 0xd208, 0x4e89, 0x9ab4489535d34f9c), mut tex)
+    if hr < 0 { return hr }
+    defer { if image.tex == 0 { bloodvp.com.release(tex.value) } }
+    let slice = bloodvp.com.Word { value: 0 }
+    hr = bloodvp.com.Call.subresource(bloodvp.com.slot(dxgi.value, 4), dxgi.value, mut slice)
+    if hr < 0 { return hr }
+    let desc = bloodvp.render.Texture { w: 0, h: 0, mips: 0, array_size: 0, format: 0, samples: 0, quality: 0, usage: 0, bind: 0, cpu: 0, misc: 0 }
+    if tex.value != checked.texture || shape != checked.shape {
+    bloodvp.render.Gpu.get_desc(bloodvp.com.slot(tex.value, 10), tex.value, mut desc)
+    if (desc.bind & 0x200) == 0 { return -2147467263 }
+    if desc.format != 103 || desc.cpu != 0 || desc.mips != 1 || desc.w.to_u64() < (shape >> 32) || desc.h.to_u64() < (shape & 0xffffffff) { return -2147024809 }
+    // GetDevice returns ID3D11Device, the same interface originally supplied to the manager.
+    let owner = bloodvp.com.Out { value: 0 }
+    bloodvp.core.Native.device_of(bloodvp.com.slot(tex.value, 3), tex.value, mut owner)
+    defer bloodvp.com.release(owner.value)
+    if owner.value != dev { return -2147024809 }
+
+        let _ = bloodvp.com.Call.drop_ref(bloodvp.com.slot(tex.value, 1), tex.value)
+        bloodvp.com.release(checked.texture)
+        checked.texture = tex.value
+        checked.shape = shape
+        checked.array_size = desc.array_size
+    }
+    if slice.value >= checked.array_size { return -2147024809 }
+    if frame == 0 {
+        bloodvp.core.mark("first_nv12")?
+        std.sys.Stdio.write_out("surface epoch=${epoch} frame=${frame} pts=${pts} texture=${tex.value} slice=${slice.value} array=${desc.array_size} format=NV12 width=${desc.w} height=${desc.h} bind=${desc.bind} misc=${desc.misc} mft_owned=1 same_device=1\n")?
+    }
+    image.tex = tex.value
+    image.slice = slice.value
+    0
+}
+
+priv fn loop_reader(reader: u64, mut packets: bloodvp.packet.Cursor, d: Decoder, trace: bool) -> i32 needs { bloodvp.packet.Io, bloodvp.win.Api, bloodvp.desktop.Api, std.Unsafe, Api, bloodvp.com.Call, bloodvp.playback.Seek, std.sys.Stdio } fails { std.sys.IoError } {
+    let begin = bloodvp.core.clock()
+    let hr = say(d.obj, 0, 0)
+    if hr < 0 { return hr }
+    let flushed = bloodvp.core.clock()
+    if packets.file != 0 { bloodvp.packet.rewind(mut packets); hr = 0 } else { hr = bloodvp.playback.seek(reader,0) }
+    if hr < 0 { return hr }
+    let sought = bloodvp.core.clock()
+    hr = say(d.obj, 0x10000003, 0)
+    let restarted = bloodvp.core.clock()
+    if trace {
+        std.sys.Stdio.write_out("loop_timing drain_done_qpc=${begin} flush_done_qpc=${flushed} seek_done_qpc=${sought} restart_done_qpc=${restarted}\n")?
+    }
+    hr
+}

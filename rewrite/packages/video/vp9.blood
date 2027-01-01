@@ -1,0 +1,93 @@
+namespace bloodvp.vp9
+
+pub const UNSUPPORTED: u32 = 0xffffffff
+
+// WebM Profile 0 is 8-bit 4:2:0. Inter frames carry the same profile bits,
+// but their color information comes from their reference frames.
+priv fn frame_color(data: u64, size: u64, shape: u64) -> u32 needs { std.Unsafe } {
+    if size == 0 { return UNSUPPORTED }
+    let bytes = std.ffi.Ptr.from_raw<u8>(data)
+    let first = bytes.read()
+    if (first & 0xf0) != 0x80 { return UNSUPPORTED }
+    if (first & 0x0c) != 0 { return 0 }
+    if size < 9 || bytes.read_at(1) != 0x49 || bytes.read_at(2) != 0x83 || bytes.read_at(3) != 0x42 { return UNSUPPORTED }
+    let color = bytes.read_at(4).to_u64()
+    let color_space = color >> 5
+    if color_space != 0 && color_space != 2 { return UNSUPPORTED }
+    let middle = bytes.read_at(6).to_u64()
+    let width = 1 + ((color & 15) << 12) + (bytes.read_at(5).to_u64() << 4) + (middle >> 4)
+    let height = 1 + ((middle & 15) << 12) + (bytes.read_at(7).to_u64() << 4) + (bytes.read_at(8).to_u64() >> 4)
+    if ((width << 32) | height) != shape { return UNSUPPORTED }
+    if (color & 16) != 0 { 36 } else { 20 }
+}
+
+priv fn packet_color(data: u64, size: u64, shape: u64, need_key: bool) -> u32 needs { std.Unsafe } {
+    if size == 0 { return UNSUPPORTED }
+    let bytes = std.ffi.Ptr.from_raw<u8>(data)
+    let marker = bytes.read_at(size-1).to_u64()
+    if (marker & 0xe0) != 0xc0 {
+        let color = frame_color(data,size,shape)
+        return if need_key && color == 0 { UNSUPPORTED } else { color }
+    }
+    let frames = (marker & 7)+1
+    let width = ((marker >> 3) & 3)+1
+    let index_length = 2+frames*width
+    if index_length > size || bytes.read_at(size-index_length).to_u64() != marker {
+        let color = frame_color(data,size,shape)
+        return if need_key && color == 0 { UNSUPPORTED } else { color }
+    }
+    let boundary = size-index_length
+    let next = 0u64
+    let color = 0u32
+    for i in 0..frames {
+        let length = 0u64
+        for j in 0..width { length |= bytes.read_at(boundary+1+i*width+j).to_u64() << (8*j) }
+        if length == 0 || length > boundary-next { return UNSUPPORTED }
+        let value = frame_color(data+next,length,shape)
+        if value == UNSUPPORTED || (need_key && i == 0 && value == 0) { return UNSUPPORTED }
+        if value != 0 {
+            if color != 0 && color != value { return UNSUPPORTED }
+            color = value
+        }
+        next += length
+    }
+    if next != boundary { UNSUPPORTED } else { color }
+}
+
+pub fn sample_color(sample: u64, shape: u64, need_key: bool) -> u32 needs { std.Unsafe, bloodvp.com.Call, bloodvp.core.Native } {
+    let count = bloodvp.com.Word { value: 0 }
+    if bloodvp.com.Call.subresource(bloodvp.com.slot(sample,39),sample,mut count) < 0 || count.value != 1 { return UNSUPPORTED }
+    let buffer = bloodvp.com.Out { value: 0 }
+    if bloodvp.com.Call.indexed_out(bloodvp.com.slot(sample,40),sample,0,mut buffer) < 0 { return UNSUPPORTED }
+    defer bloodvp.com.release(buffer.value)
+    let data = bloodvp.com.Out { value: 0 }
+    let length = bloodvp.com.Word { value: 0 }
+    if bloodvp.core.Native.lock(bloodvp.com.slot(buffer.value,3),buffer.value,mut data,0,mut length) < 0 { return UNSUPPORTED }
+    defer { let _ = bloodvp.core.Native.simple(bloodvp.com.slot(buffer.value,4),buffer.value) }
+    if data.value == 0 || length.value > bloodvp.packet.MAX_PACKET { return UNSUPPORTED }
+    packet_color(data.value,length.value.to_u64(),shape,need_key)
+}
+
+test "VP9 validates profile, keyframe shape, color and superframe length" {
+    provide { std.Unsafe } { provide { bloodvp.packet.Io } {
+        // Profile 0, BT.709 limited, keyframe at 640x360, one inter frame,
+        // and the two-entry VP9 index. The remaining bitstream is not used here.
+        let bytes = [0x82u8,0x49u8,0x83u8,0x42u8,0x40u8,0x27u8,0xf0u8,0x16u8,0x70u8,
+                     0x86u8,0xc1u8,9u8,1u8,0xc1u8]
+        let data = bloodvp.packet.Io.alloc(0,bytes.len())
+        assert data != 0
+        defer { let _ = bloodvp.packet.Io.free(data) }
+        let ptr = std.ffi.MutPtr.from_raw<u8>(data)
+        for i in 0..bytes.len() { ptr.write_at(i,bytes[i]) }
+        let shape = (640u64 << 32) | 360
+        assert packet_color(data,bytes.len(),shape,true) == 20
+        assert packet_color(data,9,shape+2,true) == UNSUPPORTED
+        assert packet_color(data+9,1,shape,true) == UNSUPPORTED
+        ptr.write_at(11,10)
+        assert packet_color(data,bytes.len(),shape,true) == UNSUPPORTED
+        ptr.write_at(0,0xa2)
+        assert packet_color(data,9,shape,true) == UNSUPPORTED
+        ptr.write_at(0,0x82); ptr.write_at(4,0x50)
+        assert packet_color(data,9,shape,true) == 36
+    } }
+}

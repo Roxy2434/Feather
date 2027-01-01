@@ -1,0 +1,177 @@
+namespace featherthumb.main
+
+// Windows SDK 10.0.22000.0: ShObjIdl_core.h IShellItemImageFactory,
+// gdiplusinit.h and gdiplusflat.h. All COM calls remain on this helper's STA.
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32, b: u16, c: u16, d0: u8, d1: u8, d2: u8, d3: u8, d4: u8, d5: u8, d6: u8, d7: u8 }
+@repr(C) @derive(Copy)
+pub struct Out { value: u64 }
+@repr(C) @derive(Copy)
+pub struct Word { value: u32 }
+@repr(C) @derive(Copy)
+pub struct Size { width: i32, height: i32 }
+@repr(C) @derive(Copy)
+pub struct Startup { version: u32, callback: u64, suppress_thread: i32, suppress_codecs: i32 }
+
+pub extern service Api {
+    fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn co_exit() = "CoUninitialize"
+    fn shell_item(path: u64, context: u64, iid: Guid, mut result: Out) -> i32 = "SHCreateItemFromParsingName"
+    @indirect fn image(f: u64, obj: u64, move size: Size, flags: u32, mut bitmap: Out) -> i32
+    @indirect fn release(f: u64, obj: u64) -> u32
+    fn gdip_start(mut token: Out, input: Startup, output: u64) -> i32 = "GdiplusStartup"
+    fn gdip_stop(token: u64) = "GdiplusShutdown"
+    fn bitmap(hbitmap: u64, palette: u64, mut image: Out) -> i32 = "GdipCreateBitmapFromHBITMAP"
+    fn width(image: u64, mut width: Word) -> i32 = "GdipGetImageWidth"
+    fn height(image: u64, mut height: Word) -> i32 = "GdipGetImageHeight"
+    fn save(image: u64, path: u64, encoder: Guid, parameters: u64) -> i32 = "GdipSaveImageToFile"
+    fn dispose(image: u64) -> i32 = "GdipDisposeImage"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+    fn attrs(path: u64) -> u32 = "GetFileAttributesW"
+    fn delete_file(path: u64) -> i32 = "DeleteFileW"
+    fn command_line() -> u64 = "GetCommandLineW"
+    fn argv(line: u64, mut count: Word) -> u64 = "CommandLineToArgvW"
+    fn utf16(cp: u32, flags: u32, @ptr bytes: [u8], len: i32, out: u64, cap: i32) -> i32 = "MultiByteToWideChar"
+    fn utf8(cp: u32, flags: u32, src: u64, len: i32, @ptr mut out: [u8], cap: i32, def: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn free(ptr: u64) -> u64 = "LocalFree"
+    fn exit(code: u32) = "ExitProcess"
+}
+
+pub fn guid(a: u32, b: u16, c: u16, d: u64) -> Guid {
+    Guid { a, b, c, d0: (d>>56).to_u8(), d1: ((d>>48)&255).to_u8(), d2: ((d>>40)&255).to_u8(), d3: ((d>>32)&255).to_u8(), d4: ((d>>24)&255).to_u8(), d5: ((d>>16)&255).to_u8(), d6: ((d>>8)&255).to_u8(), d7: (d&255).to_u8() }
+}
+
+priv fn slot(obj: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+priv fn wide(s: str) -> u64 needs { Api } {
+    let bytes = std.bytes.of_str(s)
+    let n = Api.utf16(65001,8,bytes,bytes.len().to_i32(),0,0)
+    if n <= 0 { return 0 }
+    let p = Api.alloc(0x40,(n.to_u64()+1)*2)
+    if p == 0 { return 0 }
+    if Api.utf16(65001,8,bytes,bytes.len().to_i32(),p,n) != n { let _ = Api.free(p); return 0 }
+    p
+}
+
+priv fn text(p: u64) -> str needs { Api } {
+    let empty = Vec.new<u8>()
+    let n = Api.utf8(65001,0,p,-1,mut empty,0,0,0)
+    if n <= 1 || n > 131072 { return "" }
+    let bytes = Vec.filled<u8>(n.to_u64(),0)
+    if Api.utf8(65001,0,p,-1,mut bytes,n,0,0) != n { return "" }
+    try { std.text.from_utf8_slice(bytes[0..n.to_u64()-1])? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn absolute_path(path: str) -> bool {
+    if path.len() < 4 || path.len() > 32000 { return false }
+    for b in std.bytes.of_str(path) { if b == 0 { return false } }
+    path.starts_with("\\\\") || (path.byte(1)==58 && (path.byte(2)==92 || path.byte(2)==47))
+}
+
+pub fn source_path(path: str) -> bool {
+    if !absolute_path(path) { return false }
+    for suffix in [".mp4",".mkv",".webm"] {
+        if path.len() < suffix.len() { continue }
+        let start = path.len()-suffix.len()
+        let matches = true
+        for i in 0..suffix.len() {
+            let byte = path.byte(start+i)
+            let lower = if byte >= 65 && byte <= 90 { byte | 32 } else { byte }
+            if lower != suffix.byte(i) { matches = false; break }
+        }
+        if matches { return true }
+    }
+    false
+}
+
+pub fn output_path(path: str) -> bool { absolute_path(path) && (path.ends_with(".png") || path.ends_with(".PNG")) }
+
+priv fn report(stage: str, status: i32, code: u32) -> u32 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("{\"v\":1,\"ok\":${code==0},\"stage\":${std.json.encode(stage)},\"status\":${status},\"exitCode\":${code}}\n")? } catch { std.sys.IoError { .. } => {} }
+    code
+}
+
+priv fn thumbnail(source: str, destination: str) -> u32 needs { std.Unsafe, Api, std.sys.Stdio } {
+    if !source_path(source) || !output_path(destination) { return report("invalid-absolute-video-or-PNG-path",0,10) }
+    let src = wide(source.replace("/","\\"))
+    let dst = wide(destination.replace("/","\\"))
+    defer { if src != 0 { let _ = Api.free(src) }; if dst != 0 { let _ = Api.free(dst) } }
+    if src == 0 || dst == 0 { return report("path-conversion",0,10) }
+    let attributes = Api.attrs(src)
+    if attributes == 0xffffffff || (attributes&16)!=0 { return report("source-not-a-file",0,10) }
+    // Cache supervisor supplies a unique temporary path and publishes only on success.
+    // Never silently overwrite a prior PNG or modify the original video.
+    if Api.attrs(dst) != 0xffffffff { return report("destination-already-exists",0,10) }
+    let hr = Api.co_init(0,2)
+    if hr < 0 { return report("COM-STA-initialize",hr,20) }
+    defer Api.co_exit()
+    let factory = Out { value: 0 }
+    let factory_iid = guid(0xbcc18b79,0xba16,0x442f,0x80c48a59c30c463b)
+    let hr = Api.shell_item(src,0,factory_iid,mut factory)
+    if hr < 0 || factory.value == 0 { return report("Shell-IShellItemImageFactory",hr,20) }
+    defer { let _ = Api.release(slot(factory.value,2),factory.value) }
+    let hbitmap = Out { value: 0 }
+    // SIIGBF_THUMBNAILONLY (8); default RESIZETOFIT, no generic-icon fallback.
+    // This downscaled image is an explicit thumbnail, never a playback setting.
+    let hr = Api.image(slot(factory.value,3),factory.value,move Size { width: 512, height: 512 },8,mut hbitmap)
+    if hr < 0 || hbitmap.value == 0 { return report("Shell-thumbnail-unavailable",hr,21) }
+    defer { let _ = Api.delete_object(hbitmap.value) }
+    let token = Out { value: 0 }
+    let status = Api.gdip_start(mut token,Startup { version: 1, callback: 0, suppress_thread: 0, suppress_codecs: 1 },0)
+    if status != 0 || token.value == 0 { return report("GDIPlus-initialize",status,22) }
+    defer Api.gdip_stop(token.value)
+    let image = Out { value: 0 }
+    let status = Api.bitmap(hbitmap.value,0,mut image)
+    if status != 0 || image.value == 0 { return report("GDIPlus-bitmap",status,22) }
+    defer { let _ = Api.dispose(image.value) }
+    let width = Word { value: 0 }
+    let height = Word { value: 0 }
+    if Api.width(image.value,mut width)!=0 || Api.height(image.value,mut height)!=0 || width.value==0 || height.value==0 || width.value>512 || height.value>512 {
+        return report("Shell-thumbnail-dimensions-outside-bounds",0,21)
+    }
+    let png = guid(0x557cf406,0x1a04,0x11d3,0x9a730000f81ef32e)
+    let status = Api.save(image.value,dst,png,0)
+    if status != 0 { let _ = Api.delete_file(dst); return report("PNG-save",status,22) }
+    try { std.sys.Stdio.write_out("{\"v\":1,\"ok\":true,\"stage\":\"thumbnail-saved\",\"width\":${width.value},\"height\":${height.value},\"boundWidth\":512,\"boundHeight\":512,\"provider\":\"Windows-Shell-thumbnail\",\"format\":\"PNG\",\"exitCode\":0}\n")? } catch { std.sys.IoError { .. } => {} }
+    0
+}
+
+pub fn main() {
+    provide { std.Unsafe } { provide { Api, std.sys.Host } {
+        let count = Word { value: 0 }
+        let argv = Api.argv(Api.command_line(),mut count)
+        if argv == 0 { Api.exit(10); return }
+        let code = 10u32
+        if count.value == 3 {
+            let args = std.ffi.Ptr.from_raw<u64>(argv)
+            code = thumbnail(text(args.read_at(1)),text(args.read_at(2)))
+        } else { code = report("usage: Feather.Thumbnail.exe SOURCE_VIDEO OUTPUT_PNG",0,10) }
+        let _ = Api.free(argv)
+        if code != 0 { Api.exit(code) }
+    } }
+}
+
+test "Native thumbnail ABI matches Windows x64 SDK" {
+    assert std.mem.size_of<Guid>() == 16
+    assert std.mem.size_of<Size>() == 8
+    assert std.mem.size_of<Startup>() == 24
+    assert std.mem.size_of<Out>() == 8
+    let iid = guid(0xbcc18b79,0xba16,0x442f,0x80c48a59c30c463b)
+    assert iid.d0==0x80 && iid.d7==0x3b
+}
+
+test "Thumbnail paths accept supported video suffixes without slicing Unicode" {
+    assert source_path("C:\\video\\đẹp 源.MP4")
+    assert source_path("C:\\video\\đẹp 源.MkV")
+    assert source_path("C:\\video\\đẹp 源.WeBM")
+    assert source_path("\\\\server\\share\\video.mp4")
+    assert !source_path("C:\\测试")
+    assert !source_path("C:\\a名名")
+    assert !source_path("video.mp4")
+    assert output_path("C:\\cache\\đẹp #1 %.png")
+    assert !output_path("C:\\cache\\file.mp4")
+}

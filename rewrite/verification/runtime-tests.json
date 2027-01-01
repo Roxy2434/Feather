@@ -1,0 +1,76 @@
+{
+  "video": {
+    "backend": "blood-vp",
+    "first_present": true
+  },
+  "video_mkv": {
+    "backend": "blood-vp",
+    "first_present": true
+  },
+  "video_webm": {
+    "backend": "blood-vp",
+    "first_present": true
+  },
+  "we_video": {
+    "backend": "we-video",
+    "first_present": true
+  },
+  "we_video_audio": {
+    "backend": "we-video",
+    "wasapi_active": true,
+    "volume_saved": true
+  },
+  "web": {
+    "initial": {
+      "count": 1,
+      "option": false,
+      "chars": 0,
+      "general": {
+        "fps": 15,
+        "language": "en-us"
+      },
+      "filter": "none",
+      "scale": "none"
+    },
+    "live": {
+      "count": 1,
+      "option": true,
+      "chars": 0,
+      "general": {
+        "fps": 15,
+        "language": "en-us"
+      },
+      "filter": "none",
+      "scale": "none"
+    },
+    "display": {
+      "count": 0,
+      "chars": 0,
+      "general": {
+        "fps": 15,
+        "language": "en-us"
+      },
+      "filter": "contrast(1) brightness(1.5) saturate(1) hue-rotate(0deg)",
+      "scale": "-1 1"
+    },
+    "pause_resume": true
+  },
+  "web_worker_payload": {
+    "properties": 550,
+    "characters": 550000
+  },
+  "application": {
+    "confirmation_required": true,
+    "window_attached": true,
+    "owned_child_stopped": true
+  },
+  "thumbnail": "png",
+  "scene_runtime": {
+    "backend": "scene-local",
+    "first_present": true,
+    "live_setting": true,
+    "pause_resume": true
+  },
+  "image_png": "image_decoded_and_drawn",
+  "image_jpg": "image_decoded_and_drawn"
+}

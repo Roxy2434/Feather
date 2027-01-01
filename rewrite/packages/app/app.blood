@@ -1,0 +1,26 @@
+namespace feather.app
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.Unsafe } { provide { feather.source.Native, feather.win.Api, feather.web.Api, feather.blood_web.Native, feather.blood_application.Native, feather.blood_image.Native, feather.ipc.Api, feather.process.Api, feather.tray.Api, feather.dialog.Api, feather.thumbnails.Api, feather.demand.Api, feather.occlusion.Api } {
+        let _ = feather.win.Api.dpi(-4)
+        let args = feather.win.args()
+        let code = 0u32
+        if args.len() > 0 && args[0].ends_with("Feather.Web.exe") {
+            code = if args.len() == 3 && args[1] == "validate-application" { if feather.blood_application.valid(args[2]) { 0u32 } else { 96u32 } }
+                   else if args.len() == 4 && args[1] == "application" { feather.blood_application.run(args[2],args[3]) }
+                   else if args.len() == 4 && args[1] == "image" { feather.blood_image.run(args[2],args[3]) }
+                   else { feather.blood_web.run(args) }
+        } else if args.len() == 4 && args[1] == "--request" {
+            let request = std.sys.Fs.read_text(args[2])?
+            let response = feather.ipc.request(request)
+            std.sys.write_text(args[3],response)?
+            if response.contains("\"ok\":false") { code = 2 }
+        } else if args.contains("--ui") || (args.len() > 0 && args[0].ends_with("Feather.UI.exe")) {
+            code = feather.web.run(args)
+        } else {
+            code = feather.controller.run(args.contains("--background"),args.contains("--test-hidden-ui"),!args.contains("--always-play"),args.contains("--test-resource-policy"),!args.contains("--source-size"))
+        }
+        if code != 0 { feather.win.Api.exit(code) }
+    } }
+}
+

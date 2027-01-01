@@ -1,0 +1,416 @@
+namespace bloodvp.core_present
+
+pub extern service Timing {
+    fn create_raw(path: u64, access: u32, share: u32, security: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn write_raw(handle: u64, bytes: u64, length: u32, mut wrote: bloodvp.com.Word, overlapped: u64) -> i32 = "WriteFile"
+    fn timer(attrs: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW"
+    fn arm(timer: u64, mut due: bloodvp.com.Time, period: i32, callback: u64, data: u64, resume: i32) -> i32 = "SetWaitableTimer"
+}
+
+@derive(Copy)
+pub struct Playback { loop_gaps: bloodvp.desktop.LoopGaps, prior_duration: i64, device: u64, failure_phase: u64, plan: bloodvp.presenter.Plan, desktop: u64, window: u64, timer: u64, freq: i64, base: i64, origin: i64, prev_return: i64, prev_pts: i64, count: u64, late: u64, gaps: u64, max_gap: i64, max_gpu_us: i64, nonzero: u64, stopped: bool, epoch_pending: bool, prior_epoch_return: i64, loop_gap_us: i64, fence_ready: u64, fence_waits: u64 }
+
+pub fn empty() -> Playback {
+    Playback { loop_gaps: bloodvp.desktop.LoopGaps { count: 0, minimum: 0, maximum: 0, sum: 0, over_target: 0 }, prior_duration: 0, device: 0, failure_phase: 5, plan: bloodvp.presenter.empty(), desktop: 0, window: 0, timer: 0, freq: 0, base: 0, origin: 0, prev_return: 0, prev_pts: 0, count: 0, late: 0, gaps: 0, max_gap: 0, max_gpu_us: 0, nonzero: 0, stopped: false, epoch_pending: false, prior_epoch_return: 0, loop_gap_us: 0, fence_ready: 0, fence_waits: 0 }
+}
+
+pub fn close(p: Playback) needs { std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api } {
+    bloodvp.presenter.close(p.plan)
+    if p.timer != 0 { let _ = bloodvp.win.Api.close_handle(p.timer) }
+    if p.window != 0 { let _ = bloodvp.win.Api.destroy(p.window); bloodvp.win.unregister() }
+}
+
+pub fn transfer_key() -> bloodvp.com.Guid { bloodvp.com.guid(0x5fb0fce9,0xbe5c,0x4935,0xa811ec838f8eed93) }
+
+pub fn color(ty: u64) -> u32 needs { std.Unsafe, bloodvp.com.Call } {
+    let matrix = bloodvp.demux.word(ty, bloodvp.com.guid(0x3e23d450, 0x2c75, 0x4d25, 0xa00eb91670d12327))
+    let prim = bloodvp.demux.word(ty, bloodvp.com.guid(0xdbfbe4d7, 0x0740, 0x4ee0, 0x8192850ab0e21935))
+    let transfer = bloodvp.demux.word(ty,transfer_key())
+    let range = bloodvp.demux.word(ty, bloodvp.com.guid(0xc21b8ee5, 0xb956, 0x4071, 0x8daf325edf5cab11))
+    let interlace = bloodvp.demux.word(ty, bloodvp.com.guid(0xe2724bb8, 0xe676, 0x4806, 0xb4b2a8d6efb44ccd))
+    // SDR BT.709 only. Accept absent metadata as the documented core policy.
+    if matrix > 1 || (prim != 0 && prim != 2) || (transfer != 0 && transfer != 5) || range > 2 || (interlace != 0 && interlace != 2 && interlace != 7) { return 0xffffffff }
+    if range == 1 { 32 + 4 } else { 16 + 4 }
+}
+
+pub fn start(mut p: Playback, dev: u64, ctx: u64, ty: u64, visible: bool, desktop: u64, source_color: u32) -> i32 needs { Timing, std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, bloodvp.callback.Events, std.sys.Stdio } fails { std.sys.IoError } {
+    p.device = dev
+    let shape = bloodvp.demux.dim(ty)
+    let rate = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.Call.get_wide(bloodvp.com.slot(ty, 8), ty, bloodvp.com.guid(0xc459a2e8, 0x3d2c, 0x4e44, 0xb132fee5156c7bb0), mut rate)
+    if hr < 0 { return hr }
+    let bits = color(ty)
+    if bits == 0xffffffff { return -2147024809 }
+    if source_color != 0 { bits = source_color }
+    p.desktop = desktop
+    p.window = if visible && desktop == 0 { bloodvp.win.new_window(true) } else { bloodvp.win.hidden_window() }
+    if p.window == 0 { return -2147467259 }
+    p.timer = Timing.timer(0, 0, 2, 0x100002)
+    if p.timer == 0 { return -2147467259 }
+    let freq = bloodvp.com.Time { value: 0 }
+    if bloodvp.win.Api.qpf(mut freq) == 0 || freq.value <= 0 { return -2147467259 }
+    p.freq = freq.value
+    let plan = bloodvp.presenter.empty()
+    let w = (shape >> 32).to_u32()
+    let h = (shape & 0xffffffff).to_u32()
+    if desktop != 0 {
+        if !bloodvp.desktop.attach(p.window,desktop,w,h,(rate.value >> 32).to_u32(),(rate.value & 0xffffffff).to_u32()) {
+            bloodvp.desktop.retire_host(desktop,1)
+            return -2147467263
+        }
+    }
+    let dw = if desktop != 0 { bloodvp.desktop.output_width(desktop) } else { w }
+    let dh = if desktop != 0 { bloodvp.desktop.output_height(desktop) } else { h }
+    let fit = desktop != 0 && bloodvp.desktop.output_fit(desktop) && dw >= 2 && dh >= 2 && dw < w && dh < h
+    hr = bloodvp.presenter.setup(mut plan, dev, ctx, p.window, w, h, if fit { dw } else { w }, if fit { dh } else { h }, (rate.value >> 32).to_u32(), (rate.value & 0xffffffff).to_u32(), false)
+    if fit && (hr == -2147024809 || hr == -2005270524 || hr == -2147467263) {
+        bloodvp.presenter.close(plan)
+        plan = bloodvp.presenter.empty()
+        hr = bloodvp.presenter.setup(mut plan, dev, ctx, p.window, w, h, w, h, (rate.value >> 32).to_u32(), (rate.value & 0xffffffff).to_u32(), false)
+        std.sys.Stdio.write_out("output_fit_fallback HRESULT=${hr}\n")?
+    }
+    p.plan = plan
+    if hr < 0 { return hr }
+    let vc = p.plan.vc
+    bloodvp.render.Gpu.stream_color(bloodvp.com.slot(vc, 28), vc, p.plan.vp, 0, bloodvp.com.Word { value: bits })
+    if desktop != 0 { bloodvp.desktop.swap_size(desktop,p.plan.w,p.plan.h) }
+    bloodvp.core.mark("vp_ready")?
+    std.sys.Stdio.write_out("presentation=NEW_VP width=${p.plan.w} height=${p.plan.h} hidden=${!visible} intermediate_gpu_copy=${p.plan.target != 0} matrix=BT709 full_range_input=${bits == 36}\n")?
+    if visible && desktop == 0 { let _ = bloodvp.win.Api.show(p.window, 4) }
+    0
+}
+
+priv fn messages() -> u32 needs { std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api } {
+    let msg = bloodvp.win.Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_data: 0 }
+    for _ in 0..64 {
+        if bloodvp.win.Api.peek(mut msg, 0, 0, 0, 1) == 0 { return 0 }
+        if msg.message == 0x7e || msg.message == 0x02e0 { bloodvp.desktop.invalidate(msg.hwnd); continue }
+        if msg.message == 0x12 || msg.message == 0x10 || (msg.message == 0x100 && msg.wparam == 27) { return 1 }
+        if msg.message == 0x100 && msg.wparam == 32 && (msg.lparam & 0x40000000) == 0 { return 2 }
+        let _ = bloodvp.win.Api.translate(msg)
+        let _ = bloodvp.win.Api.dispatch(msg)
+    }
+    0
+}
+
+pub fn until(p: Playback, target: i64, frame_in_flight: bool, mut shift: bloodvp.com.Time) -> i32 needs { std.Unsafe, Timing, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu } {
+    loop {
+        let control = bloodvp.desktop.control(p.window,p.desktop,p.device,frame_in_flight,mut shift)
+        if control != 0 { return control }
+        let action = messages()
+        if action == 1 { return 1 }
+        if action == 2 {
+            let began = bloodvp.core.clock()
+            let handles: [u64; 0] = []
+            loop {
+                let paused_action = messages()
+                if paused_action == 1 { return 1 }
+                if paused_action == 2 { break }
+                let rc = bloodvp.win.Api.wait_ui(0, handles, 100, 0x04ff, 4)
+                if rc == 0xffffffff { return -2147467259 }
+            }
+            shift.value += bloodvp.core.clock() - began
+        }
+        let remain = target + shift.value - bloodvp.core.clock()
+        if remain <= 0 { return 0 }
+        if remain / p.freq > 5 { return -2147023436 }
+        let hundred_ns = remain * 10000000 / p.freq
+        let due = bloodvp.com.Time { value: -hundred_ns - 1 }
+        if Timing.arm(p.timer, mut due, 0, 0, 0, 0) == 0 { return -2147467259 }
+        if p.desktop == 0 {
+            let handles = [p.timer]
+            if bloodvp.win.Api.wait_ui(1, handles, 5100, 0x04ff, 4) > 1 { return -2147023436 }
+        } else {
+            let handles = [p.timer,bloodvp.desktop.stop_event(p.desktop),bloodvp.desktop.pause_event(p.desktop)]
+            if bloodvp.win.Api.wait_ui(3, handles, 5100, 0x04ff, 4) > 3 { return -2147023436 }
+        }
+    }
+    -2147467259
+}
+
+// The process is the ownership boundary if the device is live and completion
+// cannot be proved. Do not unwind and return an in-use frame to the MFT pool.
+pub fn retire(p: bloodvp.presenter.Plan, dev: u64, ctx: u64, seq: u64) -> i32 needs { std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let hr = bloodvp.render.Gpu.signal(bloodvp.com.slot(p.ctx4, 147), p.ctx4, p.fence, seq)
+    bloodvp.render.Gpu.flush(bloodvp.com.slot(ctx, 111), ctx)
+    wait_signaled(p, dev, ctx, seq, hr, 0)?
+}
+
+// No second Signal/Flush when the frame was already submitted before its PTS.
+priv fn wait_signaled(p: bloodvp.presenter.Plan, dev: u64, ctx: u64, seq: u64, signal: i32, desktop: u64) -> i32 needs { std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed_call = if signal < 0 { signal } else { 0i32 }
+    let lost = 0i32
+    if signal < 0 {
+        lost = bloodvp.gpu_fault.fence_check("FenceSignal",signal,dev,desktop)
+        if lost < 0 { return lost }
+    }
+    if signal >= 0 {
+        let done = bloodvp.render.Gpu.completed(bloodvp.com.slot(p.fence, 8), p.fence)
+        if done != 0xffffffffffffffff && done >= seq { return 0 }
+        let hr = bloodvp.render.Gpu.fence_event(bloodvp.com.slot(p.fence, 9), p.fence, seq, p.complete)
+        if hr < 0 {
+            failed_call = hr
+            lost = bloodvp.gpu_fault.fence_check("SetEventOnCompletion",hr,dev,desktop)
+            if lost < 0 { return lost }
+        } else {
+            let began = bloodvp.win.Api.tick()
+            while bloodvp.win.Api.tick() - began < 2000 {
+                let done = bloodvp.render.Gpu.completed(bloodvp.com.slot(p.fence, 8), p.fence)
+                if done != 0xffffffffffffffff && done >= seq { return 0 }
+                lost = bloodvp.gpu_fault.fence_check("FenceWait",failed_call,dev,desktop)
+                if lost < 0 { return lost }
+                if bloodvp.win.Api.wait(p.complete, 100) == 0xffffffff { break }
+            }
+        }
+    }
+    lost = bloodvp.gpu_fault.fence_check("Fence",failed_call,dev,desktop)
+    if lost < 0 { return lost }
+    // A fence failure does not prove the preceding blit stopped reading.
+    bloodvp.render.Gpu.end(bloodvp.com.slot(ctx, 28), ctx, p.query)
+    bloodvp.render.Gpu.flush(bloodvp.com.slot(ctx, 111), ctx)
+    let began = bloodvp.win.Api.tick()
+    while bloodvp.win.Api.tick() - began < 1000 {
+        let done = bloodvp.com.Word { value: 0 }
+        let status = bloodvp.render.Gpu.data(bloodvp.com.slot(ctx, 29), ctx, p.query, mut done, 4, 1)
+        if status == 0 && done.value != 0 { return 0 }
+        if status < 0 { failed_call = status }
+        lost = bloodvp.gpu_fault.fence_check("FenceQuery",failed_call,dev,desktop)
+        if lost < 0 { return lost }
+        bloodvp.render.Gpu.sleep(4)
+    }
+    // Best-effort logging must not unwind the unretired frame on I/O failure.
+    try { std.sys.Stdio.write_out("FAIL stage=gpu_completion_timeout fail_stop=1\n")? } catch { std.sys.IoError { .. } => {} }
+    bloodvp.desktop.gpu_failure(desktop,4,if failed_call < 0 { failed_call } else { -2147023436 },0)
+    bloodvp.win.Api.exit_process(70)
+    -2147023436
+}
+
+@derive(Copy)
+pub struct DrawTiming { start: i64, elapsed_us: i64 }
+
+@derive(Copy)
+priv struct Flight { input: u64, back: u64, output: u64, status: i32, signal: i32, prep_us: i64, submitted: bool }
+
+priv fn empty_flight() -> Flight { Flight { input: 0, back: 0, output: 0, status: 0, signal: 0, prep_us: 0, submitted: false } }
+
+// Call only after completion/device removal, or before any GPU submission.
+priv fn close_flight(f: Flight) needs { std.Unsafe, bloodvp.com.Call } {
+    bloodvp.com.release(f.output)
+    bloodvp.com.release(f.back)
+    bloodvp.com.release(f.input)
+}
+
+priv fn enqueue_frame(p: Playback, dev: u64, ctx: u64, tex: u64, slice: u32, mut f: Flight, mut timing: DrawTiming) -> i32 needs { std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu } {
+    let plan = p.plan
+    let input = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.presenter.input_view(plan, tex, slice, mut input)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(input.value)
+    let back = bloodvp.com.Out { value: 0 }
+    if plan.back == 0 {
+        hr = bloodvp.presenter.backbuffer(plan.swap, mut back)
+        if hr < 0 { return hr }
+    }
+    defer bloodvp.com.release(back.value)
+    let out = bloodvp.com.Out { value: 0 }
+    if plan.output == 0 {
+        hr = bloodvp.render.Gpu.output_view(bloodvp.com.slot(plan.video, 9), plan.video, back.value, plan.enumerator, bloodvp.render.Output { dimension: 1, mip: 0, first_slice: 0, array_size: 0 }, mut out)
+        if hr < 0 { return hr }
+    }
+    defer bloodvp.com.release(out.value)
+    let destination = if plan.output == 0 { out.value } else { plan.output }
+    f.input = input.value; input.value = 0
+    f.back = back.value; back.value = 0
+    f.output = out.value; out.value = 0
+    f.submitted = true
+    let stream = bloodvp.render.Stream { enabled: 1, output_index: 0, field: 0, past_count: 0, future_count: 0, past: 0, input: f.input, future: 0, right_past: 0, right_input: 0, right_future: 0 }
+    timing.start = bloodvp.core.clock()
+    f.status = bloodvp.render.Gpu.blt(bloodvp.com.slot(plan.vc, 53), plan.vc, plan.vp, destination, 0, 1, stream)
+    if f.status >= 0 && plan.target != 0 { bloodvp.render.Gpu.copy(bloodvp.com.slot(ctx, 47), ctx, f.back, plan.target) }
+    f.signal = bloodvp.render.Gpu.signal(bloodvp.com.slot(plan.ctx4, 147), plan.ctx4, plan.fence, p.count + 1)
+    bloodvp.render.Gpu.flush(bloodvp.com.slot(ctx, 111), ctx)
+    f.prep_us = (bloodvp.core.clock() - timing.start) * 1000000 / p.freq
+    0
+}
+
+priv fn finish_render(mut p: Playback, dev: u64, ctx: u64, f: Flight, quality: bool, capture: u64, mut timing: DrawTiming) -> i32 needs { Timing, std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = p.plan
+    let began = bloodvp.core.clock()
+    let completed = bloodvp.render.Gpu.completed(bloodvp.com.slot(plan.fence, 8), plan.fence)
+    let hr = 0i32
+    if f.signal >= 0 && completed != 0xffffffffffffffff && completed >= p.count + 1 { p.fence_ready += 1 }
+    else {
+        p.fence_waits += 1
+        hr = wait_signaled(plan, dev, ctx, p.count + 1, f.signal, p.desktop)?
+        if hr < 0 { return hr }
+    }
+    if f.status < 0 { return f.status }
+    // Active submission/retirement cost; the deliberate PTS wait is excluded.
+    timing.elapsed_us = f.prep_us + (bloodvp.core.clock() - began) * 1000000 / p.freq
+    if timing.elapsed_us > p.max_gpu_us { p.max_gpu_us = timing.elapsed_us }
+    if quality {
+        hr = quality_read(plan, dev, ctx, if plan.back == 0 { f.back } else { plan.back }, capture)?
+        if hr < 0 { return hr }
+    }
+    0
+}
+
+// Draining still retires immediately so the decoder can restart while the
+// last BGRA frame waits for presentation; no decoder sample spans a flush.
+pub fn render_frame(mut p: Playback, dev: u64, ctx: u64, tex: u64, slice: u32, quality: bool, capture: u64, mut timing: DrawTiming) -> i32 needs { Timing, std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = empty_flight()
+    defer close_flight(f)
+    let hr = enqueue_frame(p, dev, ctx, tex, slice, mut f, mut timing)
+    if hr < 0 { return hr }
+    finish_render(mut p, dev, ctx, f, quality, capture, mut timing)?
+}
+
+pub fn present_frame(mut p: Playback, pts: i64, duration: i64, timing: DrawTiming, trace: bool) -> i32 needs { Timing, std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    present_internal(mut p, pts, duration, timing, trace, true)?
+}
+
+priv fn present_internal(mut p: Playback, pts: i64, duration: i64, timing: DrawTiming, trace: bool, wait_for_pts: bool) -> i32 needs { Timing, std.Unsafe, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = p.plan
+    let hr = 0i32
+    if p.base == 0 { p.base = bloodvp.core.clock(); p.origin = pts }
+    if p.epoch_pending { p.origin = pts; p.epoch_pending = false }
+    let offset = pts - p.origin
+    if offset < 0 || offset > 864000000000 { return -2147024809 }
+    let target = p.base + pts_ticks(offset, p.freq)
+    let manual_shift = bloodvp.com.Time { value: 0 }
+    if wait_for_pts {
+        hr = until(p, target, false, mut manual_shift)
+        if hr != 0 { p.stopped = hr == 1; p.failure_phase = 7; return hr }
+    }
+    if manual_shift.value != 0 { p.base += manual_shift.value; target += manual_shift.value; p.prev_return = 0 }
+    let before = bloodvp.core.clock()
+    if (before - target) * 10000000 / p.freq > duration / 2 { p.late += 1 }
+    hr = bloodvp.presenter.present(plan)
+    if hr < 0 { p.failure_phase = 6; return hr }
+    if hr != 0 { p.nonzero += 1 }
+    let at = bloodvp.core.clock()
+    if p.prior_epoch_return != 0 {
+        p.loop_gap_us = (at - p.prior_epoch_return) * 1000000 / p.freq
+        let gap = p.loop_gap_us.to_u64()
+        if p.loop_gaps.count == 0 || gap < p.loop_gaps.minimum { p.loop_gaps.minimum = gap }
+        if gap > p.loop_gaps.maximum { p.loop_gaps.maximum = gap }
+        p.loop_gaps.count += 1
+        p.loop_gaps.sum += gap
+        if p.prior_duration > 0 && p.loop_gap_us > p.prior_duration * 3 / 20 { p.loop_gaps.over_target += 1 }
+        p.prior_epoch_return = 0
+    }
+    if p.prev_return != 0 {
+        let gap = (at - p.prev_return) * 1000000 / p.freq
+        if gap > p.max_gap { p.max_gap = gap }
+        if pts > p.prev_pts && gap > (pts - p.prev_pts) * 3 / 20 { p.gaps += 1 }
+    }
+    if trace {
+        std.sys.Stdio.write_out("frame id=${p.count} pts=${pts} duration=${duration} gpu_start_qpc=${timing.start} target_qpc=${target} submit_qpc=${before} return_qpc=${at} vp_completion_us=${timing.elapsed_us} present_status=${hr}\n")?
+    }
+    p.prev_return = at
+    p.prev_pts = pts
+    p.count += 1
+    bloodvp.desktop.frame(p.window,p.count,pts,p.loop_gap_us.to_u64(),p.loop_gaps)
+    0
+}
+
+pub fn frame(mut p: Playback, dev: u64, ctx: u64, tex: u64, slice: u32, pts: i64, duration: i64, quality: bool, capture: u64, trace: bool) -> i32 needs { Timing, std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let timing = DrawTiming { start: 0, elapsed_us: 0 }
+    let f = empty_flight()
+    defer close_flight(f)
+    let hr = enqueue_frame(p, dev, ctx, tex, slice, mut f, mut timing)
+    if hr < 0 { return hr }
+    let shift = bloodvp.com.Time { value: 0 }
+    let action = 0i32
+    if p.base != 0 {
+        if p.epoch_pending { p.origin = pts; p.epoch_pending = false }
+        let offset = pts - p.origin
+        // Validation after enqueue must still drain the GPU before returning.
+        if offset < 0 || offset > 864000000000 { action = -2147024809 }
+        else { action = until(p, p.base + pts_ticks(offset, p.freq), true, mut shift) }
+    }
+    // Stop/pause/error never authorizes returning an in-use sample to the MFT.
+    let waits_before = p.fence_waits
+    hr = finish_render(mut p, dev, ctx, f, quality, capture, mut timing)?
+    if hr < 0 { return hr }
+    close_flight(f)
+    f = empty_flight()
+    if action == 3 {
+        // Confirm GPU retirement before acknowledging a pause.
+        action = until(p, p.base + pts_ticks(pts-p.origin,p.freq), false, mut shift)
+    }
+    if action != 0 { p.stopped = action == 1; p.failure_phase = 7; return action }
+    if shift.value != 0 { p.base += shift.value; p.prev_return = 0 }
+    // The normal path already pumped messages and waited for this exact PTS.
+    // Revisit the wait only when GPU retirement blocked after that check.
+    present_internal(mut p, pts, duration, timing, trace, p.base == 0 || p.fence_waits != waits_before)?
+}
+
+priv fn quality_read(p: bloodvp.presenter.Plan, dev: u64, ctx: u64, back: u64, capture: u64) -> i32 needs { Timing, std.Unsafe, bloodvp.com.Call, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let desc = bloodvp.render.Texture { w: p.w, h: p.h, mips: 1, array_size: 1, format: 87, samples: 1, quality: 0, usage: 3, bind: 0, cpu: 0x20000, misc: 0 }
+    let staging = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.render.Gpu.texture(bloodvp.com.slot(dev, 5), dev, desc, 0, mut staging)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(staging.value)
+    bloodvp.render.Gpu.copy(bloodvp.com.slot(ctx, 47), ctx, staging.value, back)
+    hr = retire(p, dev, ctx, 2)?
+    if hr < 0 { return hr }
+    let map = bloodvp.render.Mapped { data: 0, pitch: 0, depth_pitch: 0 }
+    hr = bloodvp.render.Gpu.map(bloodvp.com.slot(ctx, 14), ctx, staging.value, 0, 1, 0, mut map)
+    if hr < 0 { return hr }
+    defer bloodvp.render.Gpu.unmap(bloodvp.com.slot(ctx, 15), ctx, staging.value, 0)
+    if map.pitch < 4 * p.w { return -2147024809 }
+    // CREATE_NEW prevents an accidental overwrite. This is diagnostic, never playback.
+    let file = if capture != 0 { Timing.create_raw(capture, 0x40000000, 0, 0, 1, 0x80, 0) } else { 0u64 }
+    if file == 0xffffffffffffffff { return -2147467259 }
+    defer { if file != 0 { let _ = bloodvp.win.Api.close_handle(file) } }
+    let min = 255u8
+    let max = 0u8
+    for y in 0..p.h.to_u64() {
+        let addr = map.data + y * map.pitch.to_u64()
+        if file != 0 {
+            let wrote = bloodvp.com.Word { value: 0 }
+            if Timing.write_raw(file, addr, p.w * 4, mut wrote, 0) == 0 || wrote.value != p.w * 4 { return -2147467259 }
+        }
+        let row = std.ffi.Ptr.from_raw<u8>(addr)
+        for x in 0..p.w.to_u64() {
+            let v = row.read_at(x * 4 + 1)
+            if v < min { min = v }
+            if v > max { max = v }
+        }
+    }
+    std.sys.Stdio.write_out("quality first_frame_bgra=${p.w}x${p.h} pitch=${map.pitch} green_min=${min} green_max=${max} nonuniform=${min != max}\n")?
+    if min == max { -2147467259 } else { 0 }
+}
+
+pub fn pause(mut p: Playback) -> i32 needs { std.Unsafe, Timing, bloodvp.win.Api, bloodvp.desktop.Api, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = bloodvp.core.clock()
+    let shift = bloodvp.com.Time { value: 0 }
+    let hr = until(p, start + p.freq * 150 / 1000, false, mut shift)
+    if hr != 0 { return hr }
+    let elapsed = bloodvp.core.clock() - start
+    p.base += elapsed
+    p.prev_return = 0
+    std.sys.Stdio.write_out("lifecycle pause_ms=${elapsed * 1000 / p.freq}\n")?
+    0
+}
+
+// Anchor all epochs to the source timeline. Seek/preroll start immediately;
+// their latency is visible as lateness, not silently added to every loop.
+pub fn next_epoch(mut p: Playback, last_duration: i64) {
+    p.base += pts_ticks(p.prev_pts - p.origin + last_duration, p.freq)
+    p.epoch_pending = true
+    p.prior_epoch_return = p.prev_return
+    p.prior_duration = last_duration
+    p.prev_return = 0
+}
+
+pub fn pts_ticks(hns: i64, frequency: i64) -> i64 {
+    hns / 10000000 * frequency + (hns % 10000000) * frequency / 10000000
+}
+
+test "PTS clock converts long clips and does not round to milliseconds" {
+    assert pts_ticks(166667, 10000000) == 166667
+    assert pts_ticks(864000000000, 30000000) == 2592000000000
+    assert pts_ticks(10000001, 24000000) == 24000002
+}

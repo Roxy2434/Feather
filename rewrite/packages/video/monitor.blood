@@ -1,0 +1,71 @@
+namespace bloodvp.monitor
+
+@repr(C) @derive(Copy)
+pub struct MonitorInfo {
+    size: u32, bounds: bloodvp.render.Rect, work: bloodvp.render.Rect, flags: u32, device: [u16;32]
+}
+
+@repr(C) @derive(Copy)
+pub struct DisplayMode {
+    device: [u16;32], spec: u16, driver: u16, size: u16, extra: u16, fields: u32,
+    display: [u32;4], color: u16, duplex: u16, yres: u16, tt: u16, collate: u16,
+    form: [u16;32], pixels: u16, bits: u32, width: u32, height: u32, options: u32, frequency: u32, tail: [u32;8]
+}
+
+@repr(C) @derive(Copy)
+pub struct OutputDesc {
+    name: [u16;32], bounds: bloodvp.render.Rect, attached: i32, rotation: u32, monitor: u64
+}
+
+pub struct Output { monitor: u64, width: u32, height: u32, dpi: u32, hz: u32 }
+
+pub fn primary(hwnd: u64) -> Output needs { bloodvp.desktop.Api } {
+    let none = Output { monitor: 0, width: 0, height: 0, dpi: 0, hz: 0 }
+    let monitor = bloodvp.desktop.Api.monitor_from_point(0,1)
+    if monitor == 0 { return none }
+    let zero = bloodvp.render.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    let info = MonitorInfo { size: 104, bounds: zero, work: zero, flags: 0, device: [0;32] }
+    if bloodvp.desktop.Api.monitor_info(monitor,mut info) == 0 || (info.flags & 1) == 0 { return none }
+    let w = info.bounds.right-info.bounds.left
+    let h = info.bounds.bottom-info.bounds.top
+    if w <= 0 || h <= 0 { return none }
+    let mode = DisplayMode { device: [0;32], spec: 0, driver: 0, size: 220, extra: 0, fields: 0, display: [0;4],
+        color: 0, duplex: 0, yres: 0, tt: 0, collate: 0, form: [0;32], pixels: 0, bits: 0, width: 0, height: 0,
+        options: 0, frequency: 0, tail: [0;8] }
+    let hz = if bloodvp.desktop.Api.display_mode(info.device,0xffffffff,mut mode) != 0 && mode.frequency > 1 { mode.frequency } else { 0u32 }
+    Output { monitor, width: w.to_u32(), height: h.to_u32(), dpi: bloodvp.desktop.Api.dpi(hwnd), hz }
+}
+
+pub fn adapter(desktop: u64, monitor: u64) -> u64 needs { std.Unsafe, bloodvp.desktop.Api, bloodvp.com.Call, bloodvp.render.Gpu, bloodvp.media.Mf } {
+    let factory = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.media.Mf.create_factory(bloodvp.com.guid(0x770aae78,0xf26f,0x4dba,0xa829253c83d1b387),mut factory)
+    if hr < 0 { return 0 }
+    defer bloodvp.com.release(factory.value)
+    for a in 0u32..32u32 {
+        let gpu = bloodvp.com.Out { value: 0 }
+        if bloodvp.com.Call.indexed_out(bloodvp.com.slot(factory.value,12),factory.value,a,mut gpu) < 0 { break }
+        for i in 0u32..32u32 {
+            let display = bloodvp.com.Out { value: 0 }
+            if bloodvp.com.Call.indexed_out(bloodvp.com.slot(gpu.value,7),gpu.value,i,mut display) < 0 { break }
+            let zero = bloodvp.render.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+            let desc = OutputDesc { name: [0;32], bounds: zero, attached: 0, rotation: 0, monitor: 0 }
+            let ok = bloodvp.desktop.Api.output_desc(bloodvp.com.slot(display.value,7),display.value,mut desc) >= 0
+            bloodvp.com.release(display.value)
+            if !ok || desc.attached == 0 || desc.monitor != monitor { continue }
+            let id = bloodvp.diagnostic.AdapterDesc { description: [0;128], vendor: 0, device: 0, subsystem: 0, revision: 0,
+                dedicated_video: 0, dedicated_system: 0, shared: 0, luid_lo: 0, luid_hi: 0 }
+            if bloodvp.render.Gpu.adapter_desc(bloodvp.com.slot(gpu.value,8),gpu.value,mut id) >= 0 {
+                bloodvp.desktop.output_adapter(desktop,id.luid_lo,id.luid_hi)
+            }
+            return gpu.value
+        }
+        bloodvp.com.release(gpu.value)
+    }
+    0
+}
+
+test "Monitor and DXGI output Win64 ABI" {
+    assert std.mem.size_of<MonitorInfo>() == 104
+    assert std.mem.size_of<DisplayMode>() == 220
+    assert std.mem.size_of<OutputDesc>() == 96
+}

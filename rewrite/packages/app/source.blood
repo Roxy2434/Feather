@@ -1,0 +1,94 @@
+namespace feather.source
+
+@repr(C) @derive(Copy)
+pub struct Info { attrs: u32, created_low: u32, created_high: u32, accessed_low: u32, accessed_high: u32, written_low: u32, written_high: u32, volume: u32, size_high: u32, size_low: u32, links: u32, id_high: u32, id_low: u32 }
+pub struct Lease { path: str, handle: u64, directories: Vec<u64> }
+pub extern service Native {
+    fn info(handle: u64, mut data: Info) -> i32 = "GetFileInformationByHandle"
+    fn read(handle: u64, buffer: u64, size: u32, mut count: feather.win.Word, overlapped: u64) -> i32 = "ReadFile"
+    fn full(path: u64, length: u32, output: u64, part: u64) -> u32 = "GetFullPathNameW"
+}
+
+pub fn empty_info() -> Info { Info { attrs: 0, created_low: 0, created_high: 0, accessed_low: 0, accessed_high: 0, written_low: 0, written_high: 0, volume: 0, size_high: 0, size_low: 0, links: 0, id_high: 0, id_low: 0 } }
+pub fn identity(handle: u64) -> str needs { Native } {
+    let data = empty_info()
+    if Native.info(handle,mut data) == 0 { return "" }
+    "${data.volume}:${data.id_high}:${data.id_low}:${data.created_high}:${data.created_low}:${data.written_high}:${data.written_low}:${data.size_high}:${data.size_low}"
+}
+pub fn allowed(attrs: u32, directory: bool) -> bool { (attrs & 0x400) == 0 && ((attrs & 0x10) != 0) == directory }
+
+pub fn close(lease: Lease) needs { feather.win.Api } {
+    if lease.handle != 0 { let _ = feather.win.Api.close(lease.handle) }
+    for handle in lease.directories { let _ = feather.win.Api.close(handle) }
+}
+
+// Normal DOS drive paths only. Every ancestor is opened top-down without
+// write/delete sharing; reparse points are explicitly unsupported in this slice.
+// This is a Windows path-lifetime policy, not an immutable-content certificate.
+pub fn acquire(path: str) -> Lease needs { std.Unsafe, Native, feather.win.Api } {
+    acquire_source(path,false,false)
+}
+
+pub fn acquire_web_media(path: str, directory: bool) -> Lease needs { std.Unsafe, Native, feather.win.Api } {
+    acquire_source(path,directory,true)
+}
+
+priv fn acquire_source(path: str, directory: bool, canonical_path: bool) -> Lease needs { std.Unsafe, Native, feather.win.Api } {
+    let lease = Lease { path: path.clone(), handle: 0, directories: [] }
+    let input = feather.win.wide(path)
+    let output = feather.win.Api.alloc(0x40,65536)
+    defer { let _ = feather.win.Api.free(input); if output != 0 { let _ = feather.win.Api.free(output) } }
+    if output == 0 { return lease }
+    let count = Native.full(input,32768,output,0)
+    if count == 0 || count >= 32768 { return lease }
+    let canonical = feather.win.text(output).replace("\\","/")
+    let parents = Vec.new<str>()
+    let cursor = canonical.clone()
+    for _ in 0..256 {
+        let parent = try { std.path.parent(cursor)? } catch { std.NotFound { .. } => { break } }
+        if parent.len() <= 3 || parent == cursor { break }
+        parents.push(parent.clone()); cursor = parent
+    }
+    // Bound depth rather than silently leaving an unprotected ancestor chain.
+    if parents.len() >= 256 { return lease }
+    let failed = false
+    for i in 0..parents.len() {
+        let name = feather.win.wide(parents[parents.len()-1-i])
+        let handle = feather.win.Api.create_file(name,0x80,1,0,3,0x02200000,0)
+        let _ = feather.win.Api.free(name)
+        if handle == 0 || handle == 0xffffffffffffffff { failed = true; break }
+        let data = empty_info()
+        if Native.info(handle,mut data) == 0 || !allowed(data.attrs,true) { let _ = feather.win.Api.close(handle); failed = true; break }
+        lease.directories.push(handle)
+    }
+    if !failed {
+        let name = feather.win.wide(canonical)
+        let handle = if directory {
+            feather.win.Api.create_file(name,0x80,1,0,3,0x02200000,0)
+        } else {
+            feather.win.Api.create_file(name,0x80000000,1,0,3,0x00200080,0)
+        }
+        let _ = feather.win.Api.free(name)
+        if handle != 0 && handle != 0xffffffffffffffff {
+            let data = empty_info()
+            if Native.info(handle,mut data) != 0 && allowed(data.attrs,directory) { lease.handle = handle }
+            else { let _ = feather.win.Api.close(handle) }
+        }
+    }
+    if canonical_path && lease.handle != 0 { lease.path = canonical.clone() }
+    if lease.handle == 0 {
+        for handle in lease.directories { let _ = feather.win.Api.close(handle) }
+        lease.directories = []
+    }
+    lease
+}
+
+test "Source lease rejects directories/reparse files instead of following aliases" {
+    assert std.mem.size_of<Info>() == 52
+    assert allowed(0x20,false)
+    assert allowed(0x10,true)
+    assert !allowed(0x410,true)
+    assert !allowed(0x420,false)
+    assert !allowed(0x10,false)
+    assert !allowed(0x20,true)
+}

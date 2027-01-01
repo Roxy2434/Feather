@@ -1,0 +1,5 @@
+namespace bloodvp.callback
+
+pub extern service Events {
+    fn create(attrs: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+}

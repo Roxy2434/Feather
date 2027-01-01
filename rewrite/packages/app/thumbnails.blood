@@ -1,0 +1,292 @@
+namespace feather.thumbnails
+
+// Disk thumbnails are separate from wallpaper rendering. Only one short-lived
+// Shell helper runs at a time; controller stores paths/identity, never pixels.
+pub const MAX_ENTRIES: u64 = 64
+pub const MAX_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_IMAGE: u64 = 1024 * 1024
+pub const MAX_PENDING: u64 = 8
+
+@repr(C) @derive(Copy)
+pub struct FileInfo { attrs: u32, created_lo: u32, created_hi: u32, accessed_lo: u32, accessed_hi: u32, written_lo: u32, written_hi: u32, volume: u32, size_hi: u32, size_lo: u32, links: u32, index_hi: u32, index_lo: u32 }
+@repr(C) @derive(Copy)
+pub struct Digest { a: u64, b: u64, c: u64, d: u64 }
+@derive(std.Json)
+pub struct Item { path: str, url: str, status: str, error: str }
+@derive(std.Json)
+pub struct Saved { path: str, key: str, bytes: u64, used: u64 }
+@derive(std.Json)
+pub struct Index { version: u32 = 1, items: Vec<Saved> }
+pub struct Entry { path: str, key: str, url: str, status: str, error: str, bytes: u64, used: u64 }
+pub struct Cache { entries: Vec<Entry>, child: feather.process.Child, active_key: str, temporary: str, began: u64, dirty: bool }
+
+pub extern service Api {
+    fn read(file: u64, bytes: u64, count: u32, mut got: feather.win.Word, ov: u64) -> i32 = "ReadFile"
+    fn info(file: u64, mut info: FileInfo) -> i32 = "GetFileInformationByHandle"
+    fn remove(path: u64) -> i32 = "DeleteFileW"
+    fn hash(algorithm: u64, secret: u64, secret_size: u32, @ptr data: [u8], bytes: u32, mut out: Digest, size: u32) -> i32 = "BCryptHash"
+}
+
+pub fn empty() -> Cache { Cache { entries: [], child: feather.process.empty(), active_key: "", temporary: "", began: 0, dirty: false } }
+
+priv fn data(path: str) -> FileInfo needs { Api, feather.win.Api } {
+    let info = FileInfo { attrs: 0, created_lo: 0, created_hi: 0, accessed_lo: 0, accessed_hi: 0, written_lo: 0, written_hi: 0, volume: 0, size_hi: 0, size_lo: 0, links: 0, index_hi: 0, index_lo: 0 }
+    let wide = feather.win.wide(path)
+    defer { let _ = feather.win.Api.free(wide) }
+    let file = feather.win.Api.create_file(wide,0,7,0,3,0x80,0)
+    if file == 0xffffffffffffffff { return info }
+    defer { let _ = feather.win.Api.close(file) }
+    if Api.info(file,mut info) == 0 { info.attrs = 0 }
+    info
+}
+
+pub fn identity(path: str) -> str needs { Api, feather.win.Api } {
+    let info = data(path)
+    if info.attrs == 0 || (info.attrs & 0x10) != 0 { return "" }
+    let input = std.bytes.of_str("${path}|${info.volume}|${info.index_hi}:${info.index_lo}|${info.written_hi}:${info.written_lo}|${info.size_hi}:${info.size_lo}|shell-thumbnail-v1-512x512")
+    let digest = Digest { a: 0, b: 0, c: 0, d: 0 }
+    if Api.hash(0x41,0,0,input,input.len().to_u32(),mut digest,32) < 0 { return "" }
+    "${digest.a}-${digest.b}-${digest.c}-${digest.d}"
+}
+
+priv fn folder() -> str needs { std.Unsafe, feather.win.Api } { std.path.join(feather.win.exe_dir(),"data/thumbnails") }
+priv fn cache_file(key: str) -> str needs { std.Unsafe, feather.win.Api } { std.path.join(folder(),"${key}.png") }
+priv fn safe_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 90 { return false }
+    for b in std.bytes.of_str(key) { if (b < 48 || b > 57) && b != 45 { return false } }
+    true
+}
+priv fn erase(path: str) needs { Api, feather.win.Api } {
+    let p = feather.win.wide(path)
+    let _ = Api.remove(p)
+    let _ = feather.win.Api.free(p)
+}
+priv fn image_size(path: str) -> u64 needs { std.Unsafe, Api, feather.win.Api } {
+    let info = data(path)
+    if info.attrs == 0 || info.size_hi != 0 || info.size_lo < 33 || info.size_lo.to_u64() > MAX_IMAGE { return 0 }
+    let name = feather.win.wide(path)
+    defer { let _ = feather.win.Api.free(name) }
+    let file = feather.win.Api.create_file(name,0x80000000,7,0,3,0x80,0)
+    if file == 0xffffffffffffffff { return 0 }
+    defer { let _ = feather.win.Api.close(file) }
+    let header = feather.win.Api.alloc(0x40,33)
+    if header == 0 { return 0 }
+    defer { let _ = feather.win.Api.free(header) }
+    let got = feather.win.Word { value: 0 }
+    if Api.read(file,header,33,mut got,0) == 0 || got.value != 33 { return 0 }
+    let b = std.ffi.Ptr.from_raw<u8>(header)
+    let sig = [137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8,0u8,0u8,0u8,13u8,73u8,72u8,68u8,82u8]
+    for i in 0..16u64 { if b.read_at(i) != sig[i] { return 0 } }
+    let width = 0u32
+    let height = 0u32
+    for i in 0..4u64 { width = (width << 8) | b.read_at(16+i).to_u32(); height = (height << 8) | b.read_at(20+i).to_u32() }
+    if width == 0 || height == 0 || width > 512 || height > 512 { return 0 }
+    info.size_lo.to_u64()
+}
+
+pub fn view(cache: Cache) -> Vec<Item> {
+    let items = Vec.new<Item>()
+    for entry in cache.entries { items.push(Item { path: entry.path.clone(), url: entry.url.clone(), status: entry.status.clone(), error: entry.error.clone() }) }
+    items
+}
+
+pub fn load() -> Cache needs { std.Unsafe, std.sys.Fs, feather.win.Api, Api } {
+    let cache = load_index()
+    clean_unindexed(cache)
+    cache
+}
+
+priv fn load_index() -> Cache needs { std.Unsafe, std.sys.Fs, feather.win.Api, Api } {
+    let cache = empty()
+    try {
+        std.sys.Fs.make_dir_all(folder())?
+        let path = std.path.join(folder(),"index.json")
+        if !std.sys.Fs.exists(path)? { return cache }
+        let raw = std.sys.Fs.read_text(path)?
+        if raw.len() > 131072 { return cache }
+        try {
+            let index = std.json.decode<Index>(raw)?
+            let total = 0u64
+            if index.version != 1 { return cache }
+            for saved in index.items {
+                if cache.entries.len() >= MAX_ENTRIES { break }
+                if !safe_key(saved.key) || !feather.controller.valid_path(saved.path) { continue }
+                let file = cache_file(saved.key)
+                let size = image_size(file)
+                if size == 0 || size > MAX_IMAGE || total+size > MAX_BYTES { continue }
+                total += size
+                // Identity is revalidated before publishing a URL to the UI.
+                let duplicate = false
+                for entry in cache.entries { if entry.key == saved.key || entry.path == saved.path { duplicate = true } }
+                if !duplicate { cache.entries.push(Entry { path: saved.path.clone(), key: saved.key.clone(), url: "", status: "cached", error: "", bytes: size, used: saved.used }) }
+            }
+        } catch { std.json.Bad { .. } => {} }
+    } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} }
+    cache
+}
+
+// Remove only names produced by this cache, inside its own directory. A crash
+// between PNG publication and index rename must not grow unaccounted files.
+priv fn clean_unindexed(cache: Cache) needs { std.Unsafe, std.sys.Fs, Api, feather.win.Api } {
+    try {
+        let files = std.sys.Fs.list(folder())?
+        let checked = 0u64
+        for file in files {
+            if checked >= 1024 { break }
+            checked += 1
+            let name = file.name
+            let owned = false
+            if name.ends_with(".tmp.png") { owned = safe_key(name[0..name.len()-8]) }
+            else if name.ends_with(".png") {
+                let key = name[0..name.len()-4]
+                if safe_key(key) {
+                    owned = true
+                    for entry in cache.entries { if entry.key == key { owned = false } }
+                }
+            }
+            if owned { erase(std.path.join(folder(),name)) }
+        }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn persist(mut cache: Cache) needs { std.Unsafe, std.sys.Fs, feather.win.Api, feather.process.Api } {
+    if !cache.dirty { return }
+    let items = Vec.new<Saved>()
+    for entry in cache.entries {
+        if entry.status == "ready" || entry.status == "cached" { items.push(Saved { path: entry.path.clone(), key: entry.key.clone(), bytes: entry.bytes, used: entry.used }) }
+    }
+    let path = std.path.join(folder(),"index.json")
+    let temporary = "${path}.tmp"
+    try { std.sys.write_text(temporary,std.json.encode(Index { version: 1, items }))? } catch { std.sys.IoError { .. } => { return } }
+    let from = feather.win.wide(temporary)
+    let to = feather.win.wide(path)
+    let result = feather.process.Api.move_file(from,to,9)
+    let _ = feather.win.Api.free(from); let _ = feather.win.Api.free(to)
+    if result != 0 { cache.dirty = false }
+}
+
+priv fn evict_one(mut cache: Cache) -> bool needs { std.Unsafe, Api, feather.win.Api } {
+    let candidate = 0xffffffffffffffffu64
+    let oldest = 0xffffffffffffffffu64
+    for i in 0..cache.entries.len() {
+        let item = cache.entries[i]
+        if item.key != cache.active_key && item.status != "queued" && item.used < oldest { oldest = item.used; candidate = i }
+    }
+    if candidate == 0xffffffffffffffff { return false }
+    let remaining = Vec.new<Entry>()
+    for i in 0..cache.entries.len() {
+        let item = cache.entries[i]
+        if i == candidate { if safe_key(item.key) { erase(cache_file(item.key)) } }
+        else { remaining.push(Entry { path: item.path.clone(), key: item.key.clone(), url: item.url.clone(), status: item.status.clone(), error: item.error.clone(), bytes: item.bytes, used: item.used }) }
+    }
+    cache.entries = remaining
+    cache.dirty = true
+    true
+}
+
+pub fn request(mut cache: Cache, path: str) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let key = identity(path)
+    if key.is_empty() { return "thumbnail-source-unavailable" }
+    let queued = 0u64
+    for entry in cache.entries { if entry.status == "queued" || entry.status == "running" { queued += 1 } }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].path != path { continue }
+        if cache.entries[i].key == key {
+            cache.entries[i].used = feather.win.Api.tick()
+            let size = image_size(cache_file(key))
+            if cache.entries[i].status == "cached" && size > 0 && size <= MAX_IMAGE { cache.entries[i].status = "ready"; cache.entries[i].url = feather.web.file_url(cache_file(key)) }
+            if cache.entries[i].status == "cancelled" || ((cache.entries[i].status == "cached" || cache.entries[i].status == "ready") && (size == 0 || size > MAX_IMAGE)) {
+                if queued >= MAX_PENDING { return "thumbnail-queue-full" }
+                cache.entries[i].status = "queued"; cache.entries[i].error = ""; cache.entries[i].url = ""; cache.entries[i].bytes = 0
+            }
+            cache.dirty = true
+            return ""
+        }
+        if cache.entries[i].status == "running" { return "thumbnail-source-changing" }
+        if queued >= MAX_PENDING { return "thumbnail-queue-full" }
+        erase(cache_file(cache.entries[i].key))
+        cache.entries[i].key = key.clone(); cache.entries[i].url = ""; cache.entries[i].status = "queued"; cache.entries[i].error = ""; cache.entries[i].bytes = 0; cache.entries[i].used = feather.win.Api.tick()
+        cache.dirty = true
+        return ""
+    }
+    if queued >= MAX_PENDING { return "thumbnail-queue-full" }
+    if cache.entries.len() >= MAX_ENTRIES && !evict_one(mut cache) { return "thumbnail-cache-busy" }
+    cache.entries.push(Entry { path: path.clone(), key, url: "", status: "queued", error: "", bytes: 0, used: feather.win.Api.tick() })
+    cache.dirty = true
+    ""
+}
+
+pub fn cancel(mut cache: Cache) needs { std.Unsafe, Api, feather.win.Api, feather.process.Api, feather.ipc.Api, std.sys.Fs } {
+    if cache.child.handle != 0 {
+        let _ = feather.process.Api.terminate(cache.child.handle,72)
+        if feather.ipc.Api.wait(cache.child.handle,2000) != 0 { feather.win.Api.exit(75) }
+        let _ = feather.win.Api.close(cache.child.handle)
+        cache.child = feather.process.empty()
+    }
+    if !cache.temporary.is_empty() { erase(cache.temporary) }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].status == "queued" || cache.entries[i].status == "running" { cache.entries[i].status = "cancelled"; cache.entries[i].error = "UI-session-closed" }
+    }
+    cache.active_key = ""; cache.temporary = ""
+    persist(mut cache)
+}
+
+pub fn refresh(mut cache: Cache, job: u64, hwnd: u64, ui_alive: bool) -> bool needs { std.Unsafe, Api, feather.win.Api, feather.process.Api, feather.ipc.Api, std.sys.Fs } {
+    let changed = false
+    if !ui_alive { if cache.child.handle != 0 { cancel(mut cache); return true }; return false }
+    if cache.child.handle != 0 {
+        let exited = feather.ipc.Api.wait(cache.child.handle,0) == 0
+        let timeout = feather.win.Api.tick()-cache.began > 10000
+        if !exited && !timeout { return false }
+        let code = feather.win.Word { value: 73 }
+        if timeout && !exited {
+            let _ = feather.process.Api.terminate(cache.child.handle,73)
+            if feather.ipc.Api.wait(cache.child.handle,2000) != 0 { feather.win.Api.exit(75) }
+        } else { let _ = feather.process.Api.exit_code(cache.child.handle,mut code) }
+        let _ = feather.win.Api.close(cache.child.handle)
+        cache.child = feather.process.empty()
+        for i in 0..cache.entries.len() {
+            if cache.entries[i].key != cache.active_key { continue }
+            let size = image_size(cache.temporary)
+            let unchanged = identity(cache.entries[i].path) == cache.active_key
+            if code.value == 0 && !timeout && unchanged && size > 0 && size <= MAX_IMAGE {
+                let from = feather.win.wide(cache.temporary)
+                let to = feather.win.wide(cache_file(cache.active_key))
+                let published = feather.process.Api.move_file(from,to,9) != 0
+                let _ = feather.win.Api.free(from); let _ = feather.win.Api.free(to)
+                if published {
+                    cache.entries[i].status = "ready"; cache.entries[i].url = feather.web.file_url(cache_file(cache.active_key)); cache.entries[i].error = ""; cache.entries[i].bytes = size
+                } else { cache.entries[i].status = "error"; cache.entries[i].error = "thumbnail-publish-failed" }
+            } else { cache.entries[i].status = "error"; cache.entries[i].error = if timeout { "thumbnail-timeout" } else if !unchanged { "thumbnail-source-changed" } else { "thumbnail-unavailable-${code.value}" } }
+        }
+        erase(cache.temporary)
+        cache.active_key = ""; cache.temporary = ""; cache.dirty = true; changed = true
+        loop {
+            let total = 0u64
+            for entry in cache.entries { total += entry.bytes }
+            if total <= MAX_BYTES || !evict_one(mut cache) { break }
+        }
+        persist(mut cache)
+    }
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].status != "queued" { continue }
+        cache.active_key = cache.entries[i].key.clone()
+        cache.temporary = std.path.join(folder(),"${cache.active_key}-${feather.win.Api.tick()}.tmp.png")
+        cache.child = feather.process.spawn(job,"Feather.Thumbnail.exe",[cache.entries[i].path.clone(),cache.temporary.clone()],"")
+        cache.began = feather.win.Api.tick()
+        if cache.child.handle == 0 { cache.entries[i].status = "error"; cache.entries[i].error = "thumbnail-spawn-failed"; cache.active_key = ""; cache.temporary = "" }
+        else { cache.entries[i].status = "running"; let _ = feather.process.Api.timer(hwnd,1,200,0) }
+        changed = true
+        break
+    }
+    changed
+}
+
+test "Thumbnail cache paths cannot escape through a saved key" {
+    assert safe_key("123-456-789-10")
+    assert !safe_key("../x")
+    assert !safe_key("C:\\x")
+    assert !safe_key("")
+    assert std.mem.size_of<FileInfo>() == 52
+    assert std.mem.size_of<Digest>() == 32
+}

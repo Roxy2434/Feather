@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: file:; media-src file:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Feather Next</title><link rel="stylesheet" href="style.css"><script src="effects.js" defer></script><script src="app.js" defer></script>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true"><defs>
+<symbol id="i-feather" viewBox="0 0 24 24"><path d="M20.7 3.3C14-1 4 6 6 15l3 3C18 20 25 10 20.7 3.3Z"/><path d="m3 21 13-13M8 16v-5m4 1h5"/></symbol>
+<symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></symbol>
+<symbol id="i-display" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+<symbol id="i-sliders" viewBox="0 0 24 24"><path d="M5 3v8m0 4v6M12 3v2m0 4v12M19 3v12m0 4v2M2 11h6m1-6h6m1 10h6"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z M14 3v6h6m-10 4 5 3-5 3Z"/></symbol>
+<symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-11v1"/></symbol>
+</defs></svg>
+<aside class="sidebar">
+  <div class="brand"><span class="brand-icon"><svg><use href="#i-feather"/></svg></span><div>feather<span class="next">NEXT / M2</span></div></div>
+  <div class="nav-label">KHÔNG GIAN</div>
+  <nav aria-label="Điều hướng"><button class="nav active" id="nav-library" aria-current="page"><svg><use href="#i-grid"/></svg>Thư viện<span id="count">0</span></button><button class="nav" id="nav-settings"><svg><use href="#i-sliders"/></svg>Cài đặt</button></nav>
+  <div class="sidebar-bottom"><div class="small-leaf"><svg><use href="#i-feather"/></svg></div><strong>Nhẹ trong cách dùng.</strong><p>Đóng cửa sổ để trở về desktop.<br>Nền tiếp tục phát từ tray.</p><div class="build">FEATHER NEXT <span>0.2.0</span></div></div>
+</aside>
+<div class="workspace">
+  <header><div class="breadcrumb">Không gian cá nhân<span>/</span><strong id="page-name">Thư viện</strong></div><div class="connection"><i id="connection-dot"></i><span id="connection-label">Đang kết nối</span></div></header>
+  <div class="display-bar"><div class="display-icon"><svg><use href="#i-display"/></svg></div><div><strong>Màn hình chính</strong><span id="display-size">Video chạy sau icon desktop</span></div><span class="display-tag">DISPLAY 01</span><div class="live-state"><i id="state-dot"></i><span id="playback-state">Chưa phát nền</span></div></div>
+  <main id="library-view">
+    <div class="section-heading"><div><div class="eyebrow">THƯ VIỆN CỦA BẠN</div><h1>Một chút chuyển động.</h1><p>Chọn ảnh, video hoặc nền Wallpaper Engine cho desktop.</p></div><button class="primary" id="import"><svg><use href="#i-plus"/></svg>Thêm video</button></div>
+    <div class="web-import"><button class="secondary" id="import-image">Thêm ảnh</button><button class="secondary" id="import-web">Chọn thư mục nền WE</button><button class="secondary" id="discover-web">Tìm nền Wallpaper Engine</button></div>
+    <form id="web-picker" class="settings-card" hidden><label for="web-sources">Nền Wallpaper Engine đã tải trên máy</label><select id="web-sources"></select><button class="secondary" id="add-discovered" type="submit">Thêm vào thư viện</button><p id="web-discovery-status" role="status"></p></form>
+    <div class="tools"><label class="search"><svg><use href="#i-search"/></svg><input id="search" type="search" placeholder="Tìm trong thư viện…" aria-label="Tìm trong thư viện"></label><label class="sort"><span>Loại nền</span><select id="kind-filter" aria-label="Loại nền"><option value="">Tất cả</option><option value="image">Ảnh</option><option value="video">Video</option><option value="web">Web</option></select></label><label class="sort"><span>Sắp xếp</span><select id="sort" aria-label="Sắp xếp"><option value="recent">Mới thêm</option><option value="name">Tên A–Z</option></select></label></div>
+    <div id="library" class="cards" aria-label="Nền trong thư viện"></div>
+    <div id="no-results" class="no-results" role="status" hidden><svg><use href="#i-search"/></svg><h2>Chưa tìm thấy nền phù hợp.</h2><p>Không có kết quả cho “<span id="no-results-query"></span>”.</p><button class="secondary" id="clear-search">Xóa tìm kiếm</button></div>
+    <p class="keyboard-hint">Phím mũi tên để chọn nền · Ctrl + Enter để áp dụng</p>
+    <div id="empty" class="empty"><div class="empty-art"><div class="orbit one"></div><div class="orbit two"></div><span><svg><use href="#i-feather"/></svg></span></div><h2>Thêm nền đầu tiên.</h2><p>Chọn ảnh, video hoặc gói Wallpaper Engine trên máy.</p><button class="secondary" id="import-empty">Chọn video đầu tiên<svg><use href="#i-arrow"/></svg></button></div>
+    <div class="scope-note"><svg><use href="#i-info"/></svg><span>Ảnh, video cục bộ và các gói Wallpaper Engine.</span></div>
+  </main>
+  <main id="settings-view" hidden><div class="section-heading"><div><div class="eyebrow">CÀI ĐẶT</div><h1>Rõ ràng, từng trạng thái.</h1><p>Phát nền và quản lý tài nguyên.</p></div></div><section class="settings-card"><h2>Backend video</h2><label class="sort" for="backend-select">Renderer<select id="backend-select"><option value="blood-vp">Blood VP · mặc định</option><option value="mpv-high">mpv High · ứng viên</option><option value="native-video" hidden>Native · Media Foundation</option></select></label><p id="backend-note">Dừng nền trước khi đổi backend. mpv chưa được chốt chất lượng tương đương.</p></section><section class="settings-card" id="scene-fps-settings" hidden><h2>Scene</h2>
+  <form id="scene-fps-form">
+    <label for="scene-fps">Giới hạn FPS (1–240)</label>
+    <input id="scene-fps" type="number" min="1" max="240" step="1" value="30" required>
+    <button type="submit" class="secondary">Lưu</button>
+  </form>
+  <form id="scene-quality-form">
+    <fieldset>
+      <legend>Hiệu ứng toàn cục</legend>
+      <label><input type="checkbox" name="bloom" checked> Bloom</label>
+      <label>Bóng đổ <select name="shadowQuality"><option value="disabled">Tắt</option><option value="low">Thấp</option><option value="medium" selected>Trung bình</option><option value="high">Cao</option><option value="ultra">Rất cao</option></select></label>
+      <label><input type="checkbox" name="pcss" disabled> Bóng mềm PCSS</label>
+      <label>Ánh sáng thể tích <select name="volumetrics"><option value="disabled">Tắt</option><option value="low">Thấp</option><option value="medium" selected>Trung bình</option><option value="high">Cao</option><option value="ultra">Rất cao</option></select></label>
+      <label><input type="checkbox" name="ssao" checked> SSAO</label>
+      <label><input type="checkbox" name="reflection" checked> Phản chiếu</label>
+      <button type="submit" class="secondary">Lưu hiệu ứng</button>
+    </fieldset>
+  </form>
+</section><section class="settings-card" id="video-loading-settings" hidden><h2>Video</h2>
+  <form id="video-loading-form">
+    <label for="video-read-mode">Cách nạp video</label>
+    <select id="video-read-mode">
+      <option value="fromdisk">Đọc từ ổ đĩa</option>
+      <option value="frommemory">Nạp vào bộ nhớ</option>
+    </select>
+    <button type="submit" class="secondary">Lưu</button>
+  </form>
+  <p>Áp dụng từ lần mở nền Video tiếp theo.</p>
+  <form id="video-loop-form">
+    <label for="video-loop-mode">Chế độ lặp Video</label>
+    <select id="video-loop-mode">
+      <option value="default">Mặc định</option>
+      <option value="syncclock">Đồng bộ đồng hồ</option>
+      <option value="synctopo">Đồng bộ bộ giải mã</option>
+    </select>
+    <button type="submit" class="secondary">Lưu chế độ lặp</button>
+  </form>
+  <form id="video-monitor-audio-form" hidden>
+    <label><input id="video-monitor-audio" type="checkbox" checked> Phát âm thanh trên màn hình đang chạy video</label>
+    <button type="submit" class="secondary">Lưu cho màn hình này</button>
+  </form>
+  <form id="video-audio-output-form">
+    <label><input id="video-audio-output" type="checkbox" checked> Phát âm thanh của nền Video</label>
+    <button type="submit" class="secondary">Lưu âm thanh</button>
+  </form>
+</section><section class="settings-card" id="power-playback-settings"><h2>Phát nền theo nguồn điện</h2>
+  <form id="power-playback-form">
+    <label for="display-sleep-playback">Khi màn hình tắt</label>
+    <select id="display-sleep-playback">
+      <option value="run">Tiếp tục phát</option>
+      <option value="pause">Tạm dừng</option>
+      <option value="stop" selected>Dừng và giải phóng tài nguyên</option>
+    </select>
+    <label for="battery-playback">Khi dùng pin</label>
+    <select id="battery-playback">
+      <option value="run" selected>Tiếp tục phát</option>
+      <option value="pause">Tạm dừng</option>
+      <option value="stop">Dừng và giải phóng tài nguyên</option>
+    </select>
+    <button type="submit" class="secondary">Lưu</button>
+  </form>
+</section><section class="settings-card"><h2>Phát nền khi dùng ứng dụng khác</h2>
+  <form id="window-playback-form">
+    <label for="window-focused-playback">Khi ứng dụng khác được chọn</label>
+    <select id="window-focused-playback">
+      <option value="run" selected>Tiếp tục phát</option>
+      <option value="mute">Tắt tiếng</option>
+      <option value="pause">Tạm dừng khi ứng dụng nằm trên màn hình nền</option>
+      <option value="pauseall">Tạm dừng tất cả</option>
+    </select>
+    <label for="window-maximized-playback">Khi ứng dụng khác được phóng to</label>
+    <select id="window-maximized-playback">
+      <option value="run">Tiếp tục phát</option>
+      <option value="mute">Tắt tiếng</option>
+      <option value="pause" selected>Tạm dừng khi ứng dụng nằm trên màn hình nền</option>
+      <option value="pauseall">Tạm dừng tất cả</option>
+      <option value="stop">Dừng và giải phóng tài nguyên</option>
+    </select>
+    <label for="window-fullscreen-playback">Khi ứng dụng khác ở chế độ toàn màn hình</label>
+    <select id="window-fullscreen-playback">
+      <option value="run">Tiếp tục phát</option>
+      <option value="mute">Tắt tiếng</option>
+      <option value="pause" selected>Tạm dừng khi ứng dụng nằm trên màn hình nền</option>
+      <option value="pauseall">Tạm dừng tất cả</option>
+      <option value="stop">Dừng và giải phóng tài nguyên</option>
+    </select>
+    <button type="submit" class="secondary">Lưu</button>
+  </form>
+</section><section class="settings-card"><h2>Vòng đời ứng dụng</h2><dl><dt>Đóng X</dt><dd>Hủy cửa sổ, WebView và preview. Nền tiếp tục phát.</dd><dt>Thu nhỏ</dt><dd>Giữ UI trong bộ nhớ. Dừng preview; nền tiếp tục.</dd><dt>Tạm dừng</dt><dd>Giữ decoder, GPU và vị trí phát để tiếp tục.</dd><dt>Dừng / giải phóng</dt><dd>Đóng worker, bỏ tài nguyên video. Assignment được xóa.</dd><dt>Thoát</dt><dd>Đóng UI và các worker thuộc ứng dụng. Giữ assignment để lần chạy sau khôi phục.</dd></dl></section><section class="settings-card"><h2>Chất lượng &amp; phạm vi</h2><dl><dt>Nhịp video</dt><dd>Theo PTS và thời lượng nguồn.</dd><dt>Hình ảnh</dt><dd>Backend chọn ở trên; stretch ra màn hình chính. Blood VP dùng swap chain theo nguồn; mpv tự quản lý renderer. Không tự đổi backend hay giảm chất lượng.</dd><dt>Chưa hỗ trợ</dt><dd>Nhiều màn hình, HDR và nguồn Web trực tuyến.</dd><dt>Đường dẫn nguồn</dt><dd>File và thư mục cha được giữ khi đang gán nền. Dừng nền trước khi đổi tên/di chuyển; junction và symlink chưa hỗ trợ.</dd><dt>mpv tùy chọn</dt><dd>Blood hoạt động ngay. Chuẩn bị thư viện mpv local đúng phiên bản để bật lựa chọn mpv High.</dd><dt>Autostart Windows</dt><dd>Chưa hỗ trợ. Ứng dụng không tự đăng ký khởi động cùng Windows.</dd></dl></section><button class="danger" id="quit">Thoát Feather Next</button></main>
+  <footer><span id="library-footer">0 nền local</span><span>Blood controller <b>·</b> WebView2 UI</span></footer>
+</div>
+<aside class="inspector" aria-label="Inspector"><div class="inspector-title"><span>INSPECTOR</span><svg><use href="#i-sliders"/></svg></div><div class="poster" id="poster"><div class="poster-grid"></div><svg><use href="#i-file"/></svg><span id="poster-label">CHƯA CHỌN NỀN</span><img id="image-preview" alt="" hidden><video id="preview" controls muted playsinline controlslist="nodownload noplaybackrate" preload="none" aria-label="Preview video tắt tiếng" hidden></video></div><div class="inspector-body"><div class="type-pill"><span id="source-type">LOCAL VIDEO</span> <span id="video-format">—</span></div><h2 id="selected-name">Chọn một nền</h2><p id="selected-path" class="file-path">Thông tin và điều khiển sẽ xuất hiện tại đây.</p><p id="native-detail-note" class="preview-scope" hidden></p><button id="preview-button" class="secondary full" disabled><svg><use href="#i-play"/></svg>Xem preview (tắt tiếng)</button><p class="preview-scope" id="preview-scope">Preview thủ công, luôn tắt tiếng. Nền chỉ nhận video không có audio track.</p><section id="image-inspector" hidden><h3>Hiển thị ảnh</h3><dl class="properties"><dt>Nguồn</dt><dd id="image-size">—</dd><dt>Căn ảnh</dt><dd>Vừa màn hình chính</dd><dt>Màu</dt><dd>SDR · sRGB</dd></dl><p id="image-preview-status" class="preview-scope"></p></section><section id="web-inspector" hidden><h3>Hiệu ứng</h3><div id="web-controls"></div><p id="web-controls-note" class="preview-scope"></p><p id="scene-revision" role="status" hidden></p></section><section id="video-inspector"><div class="divider"></div><h3>Hiển thị</h3><dl class="properties"><dt>Nguồn</dt><dd id="source-size">—</dd><dt>Nhịp nguồn</dt><dd id="source-rate">—</dd><dt>Màu</dt><dd>BT.709 SDR</dd><dt>Scaling</dt><dd>Stretch · primary</dd></dl><div class="quality"><i></i>Giữ nhịp PTS và kích thước nguồn</div></section><button id="apply" class="primary full" disabled>Áp dụng lên desktop<svg><use href="#i-arrow"/></svg></button><div id="secondary-controls" hidden><button id="apply-secondary" class="secondary full" type="button">Áp dụng màn phụ</button><button id="pause-secondary" class="secondary full" type="button" hidden>Tạm dừng màn phụ</button><p id="secondary-status" class="preview-scope" role="status" hidden></p></div><div class="divider"></div><h3>Đang chạy</h3><div class="transport"><button id="pause" class="secondary" disabled><svg><use href="#i-pause"/></svg><span>Tạm dừng</span></button><button id="stop" class="icon-button" aria-label="Dừng và giải phóng nền" title="Dừng và giải phóng nền" disabled><svg><use href="#i-stop"/></svg></button></div><p class="retention">Tạm dừng giữ state và tài nguyên.<br>Dừng giải phóng worker.</p><div id="error" class="error" role="alert" hidden></div></div><div class="inspector-end"><i></i><span id="session-status">Controller chưa kết nối</span></div></aside>
+<dialog id="application-confirm" aria-labelledby="application-title">
+  <form method="dialog">
+    <h2 id="application-title">Chạy nền Application?</h2>
+    <p>Feather sẽ chạy tệp EXE bằng quyền của tài khoản Windows hiện tại.</p>
+    <p class="file-path" id="application-executable"></p>
+    <div class="transport"><button class="secondary" value="cancel" autofocus>Hủy</button><button class="primary" value="run">Chạy tệp EXE</button></div>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+</body></html>

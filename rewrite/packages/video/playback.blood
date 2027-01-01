@@ -1,0 +1,13 @@
+namespace bloodvp.playback
+
+@repr(C) @derive(Copy)
+pub struct Position { vt: u16, r1: u16, r2: u16, r3: u16, value: i64, padding: u64 }
+
+pub extern service Seek {
+    @indirect fn position(f: u64, reader: u64, format: bloodvp.com.Guid, pos: Position) -> i32
+}
+
+pub fn seek(reader: u64, pts: i64) -> i32 needs { Seek, std.Unsafe } {
+    let pos = Position { vt: 20, r1: 0, r2: 0, r3: 0, value: pts, padding: 0 }
+    Seek.position(bloodvp.com.slot(reader,8),reader,bloodvp.com.guid(0,0,0,0),pos)
+}

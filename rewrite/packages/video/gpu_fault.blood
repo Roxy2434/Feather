@@ -1,0 +1,48 @@
+namespace bloodvp.gpu_fault
+
+pub fn known_loss(hr: i32) -> bool {
+    let value = hr.to_u32()
+    value == 0x887a0005 || value == 0x887a0006 || value == 0x887a0007 || value == 0x887a0020
+}
+
+pub fn reason(dev: u64) -> i32 needs { std.Unsafe, bloodvp.render.Gpu } {
+    if dev == 0 { return 0 }
+    bloodvp.render.Gpu.removed(bloodvp.com.slot(dev,39),dev)
+}
+
+pub fn fail(stage: str, phase: u64, hr: i32, fallback: u32, dev: u64, desktop: u64) -> u32 needs { std.Unsafe, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let removed = reason(dev)
+    if !known_loss(hr) && removed >= 0 { return bloodvp.core.report_error(stage,hr,fallback)? }
+    publish(stage,phase,hr,removed,desktop)
+    if desktop != 0 { 77 } else { fallback }
+}
+
+priv fn publish(stage: str, phase: u64, hr: i32, removed: i32, desktop: u64) needs { std.Unsafe, std.sys.Stdio } {
+    bloodvp.desktop.gpu_failure(desktop,phase,hr,removed)
+    try { std.sys.Stdio.write_out("GPU_FAILURE stage=${stage} phase=${phase} HRESULT=${hr} removedReason=${removed}\n")? }
+    catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn fence_check(stage: str, hr: i32, dev: u64, desktop: u64) -> i32 needs { std.Unsafe, bloodvp.render.Gpu, bloodvp.win.Api, std.sys.Stdio } {
+    let removed = reason(dev)
+    if !known_loss(hr) && removed >= 0 { return 0 }
+    publish(stage,4,hr,removed,desktop)
+    // A submitted frame can still be owned by the GPU. End its process before
+    // the decoder sample can be returned by an ordinary defer.
+    if desktop != 0 { bloodvp.win.Api.exit_process(77) }
+    if removed < 0 { removed } else { hr }
+}
+
+pub fn frame_stage(phase: u64) -> str {
+    if phase == 6 { "Present" } else if phase == 7 { "desktop_pause_wait" } else { "VideoProcessor" }
+}
+
+test "DXGI device failures are distinct from bad media and ordinary timeouts" {
+    assert known_loss(0x887a0005u32.to_i32())
+    assert known_loss(0x887a0006u32.to_i32())
+    assert known_loss(0x887a0007u32.to_i32())
+    assert known_loss(0x887a0020u32.to_i32())
+    assert !known_loss(-2147024809)
+    assert !known_loss(-2147023436)
+    assert !known_loss(0)
+}

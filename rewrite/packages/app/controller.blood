@@ -1,0 +1,1742 @@
+namespace feather.controller
+
+@derive(std.Json)
+pub struct SceneQuality { bloom: bool, shadows: bool, ssao: bool, reflection: bool, shadowQuality: str = "medium", pcss: bool = false, volumetrics: str = "medium" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request { v: u32, id: str, cmd: str, path: str = "", wallpaperId: str = "", monitorId: str = "primary", backend: str = "", revision: Option<u64>, properties: Option<std.json.Value>, settings: Option<std.json.Value>, sceneFps: Option<std.json.Value>, sceneQuality: Option<SceneQuality>, videoReadMode: Option<str>, videoLoopMode: Option<str>, videoAudioOutput: Option<bool>, videoAudioMonitorId: str = "", powerPlayback: Option<feather.demand.PowerPlayback>, windowPlayback: Option<feather.demand.WindowPlayback>, pageToken: str = "", pageOffset: u64 = 0 }
+@derive(std.Json)
+pub struct Config { version: u32 = 1, paths: Vec<str>, assignment: str = "", resumeOnStartup: bool = true, backend: str = "blood-vp", webSettings: Vec<feather.wallpaper.Setting> = [], sceneFps: u32 = 30, sceneQuality: SceneQuality = SceneQuality { bloom: true, shadows: true, ssao: true, reflection: true }, videoReadMode: str = "fromdisk", videoLoopMode: str = "default", videoAudioOutput: bool = true, mutedVideoMonitors: Vec<str> = [], powerPlayback: feather.demand.PowerPlayback = feather.demand.default_power_playback(), windowPlayback: feather.demand.WindowPlayback = feather.demand.default_window_playback() }
+pub struct Seen { id: str, request: str, response: str }
+pub struct StopReply { id: str, request: str, box: u64 }
+pub struct Retirement { mode: str, previous: str, path: str, failure: u32, worker_due: u64, validation_due: u64, forced: bool, persist: bool, replies: Vec<StopReply> }
+pub struct Rollback { path: str, checkpoint: u64, dormant: bool, reset_reason: str }
+pub struct GpuFault { generation: u64, phase: u64, hr: i32, removed: i32, luid_high: i32, luid_low: u32 }
+pub struct SettingsEdits { queued: Vec<feather.wallpaper.Setting>, submitted: Vec<feather.wallpaper.Setting>, revision: u64, persisted: u64, restore: bool, error: str }
+pub struct NativeOutput { assignment: str = "", entry: str = "", pending: str = "", pending_entry: str = "", revision: u64 = 0, error: str = "" }
+pub struct ApplicationApproval { path: str, executable: str, identity: str }
+
+pub struct PropertySnapshot { token: str = "", path: str = "", json: str = "" }
+
+pub struct State { property_snapshot: PropertySnapshot = PropertySnapshot {}, native_output: NativeOutput, approved_applications: Vec<ApplicationApproval>, settings_edits: SettingsEdits, active_manifest: str, validation_manifest: str, frame: feather.frame_status.Sample, host_reason: u64, host_wait_until: u64, gpu_fault: GpuFault, recovery_checkpoint: u64, recovery_checkpoint_valid: bool, rollback: Rollback, worker_role: str, worker_backend: str, worker_generation: u64, reset_reason: str, retirement: Retirement, queued_apply: str, policy: feather.demand.Policy, fit_output: bool, trim_due: u64, control_started: u64, leases: Vec<feather.source.Lease>, guard_failure: u64, control_base: str, config: Config, revision: u64, state: str, error: str, job: u64, hwnd: u64, worker: feather.process.Child, ui: feather.process.Child, control: [u64;7], status: u64, worker_started: u64, ui_close: u64, ui_focus: u64, ui_started: u64, thumbnails: feather.thumbnails.Cache, validation: feather.process.Child, validation_settings: u64, validation_started: u64, requested_path: str, applying_path: str, transition: str, recovery_attempts: u32, recovery_window: u64, stable_since: u64, recovery_at: u64, resume_paused: bool, timeline_reset: bool, quit_at: u64, hidden_ui: bool, seen: Vec<Seen> }
+
+priv fn settings_edits() -> SettingsEdits { SettingsEdits { queued: [], submitted: [], revision: 0, persisted: 0, restore: false, error: "" } }
+
+pub fn empty_config() -> Config { Config { version: 1, paths: [], assignment: "", resumeOnStartup: true, backend: "blood-vp", webSettings: [], sceneFps: 30, videoReadMode: "fromdisk", powerPlayback: feather.demand.default_power_playback(), windowPlayback: feather.demand.default_window_playback() } }
+
+priv fn valid_video_read_mode(mode: str) -> bool { mode == "fromdisk" || mode == "frommemory" }
+
+test "Existing configs keep disk video loading and accept the in-memory mode" {
+    let invalid = empty_config()
+    invalid.videoReadMode = ""
+    let old = try { std.json.decode<Config>("{\"version\":1,\"paths\":[]}")? }
+        catch { std.json.Bad { .. } => { invalid } }
+    assert old.videoReadMode == "fromdisk"
+    assert valid_video_read_mode("frommemory") && !valid_video_read_mode("cache")
+}
+
+pub fn decode(text: str) -> Request fails { std.json.Bad } { std.json.decode<Request>(text)? }
+
+pub fn valid_path(path: str) -> bool {
+    if path.len() < 7 || path.len() > 32000 || path.byte(1) != 58 || (path.byte(2) != 92 && path.byte(2) != 47) { return false }
+    for b in std.bytes.of_str(path) { if b == 0 { return false } }
+    has_suffix(path,".mp4") || has_suffix(path,".mkv") || has_suffix(path,".webm") || is_image(path)
+}
+
+pub fn is_image(path: str) -> bool {
+    has_suffix(path,".png") || has_suffix(path,".jpg") || has_suffix(path,".jpeg")
+}
+
+priv fn catalog_has_room(paths: Vec<str>, path: str) -> bool {
+    // Leave space in the 1 MiB IPC envelope for settings and runtime status.
+    paths.len() < 1024 && std.json.encode(paths).len()+std.json.encode(path).len()+1 <= 262144
+}
+
+priv fn has_suffix(path: str, lower_suffix: str) -> bool {
+    if path.len() < lower_suffix.len() { return false }
+    let start = path.len()-lower_suffix.len()
+    for i in 0..lower_suffix.len() {
+        let byte = path.byte(start+i)
+        let lower = if byte >= 65 && byte <= 90 { byte | 32 } else { byte }
+        if lower != lower_suffix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn save(config: Config) -> bool needs { std.Unsafe, std.sys.Fs, feather.process.Api, feather.win.Api } {
+    let dir = feather.win.exe_dir()
+    let path = std.path.join(dir,"data/assignment.json")
+    let tmp = "${path}.tmp"
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(dir,"data"))?
+        std.sys.write_text(tmp,std.json.encode(config))?
+    } catch { std.sys.IoError { .. } => { return false } }
+    let from = feather.win.wide(tmp)
+    let to = feather.win.wide(path)
+    defer { let _ = feather.win.Api.free(from); let _ = feather.win.Api.free(to) }
+    // Flush the staged bytes before replacing the committed file on this volume.
+    let file = feather.win.Api.create_file(from,0x40000000,0,0,3,0x80,0)
+    if file == 0xffffffffffffffff { return false }
+    let flushed = feather.process.Api.flush_file(file) != 0
+    let _ = feather.win.Api.close(file)
+    if flushed && feather.process.Api.move_file(from,to,9) != 0 { return true }
+    let _ = feather.process.Api.delete_file(from)
+    false
+}
+
+priv fn save_assignment(mut s: State, path: str) -> bool needs { std.Unsafe, std.sys.Fs, feather.process.Api, feather.win.Api } {
+    if s.config.assignment == path { return true }
+    let next = s.config.clone()
+    next.assignment = path.clone()
+    if !save(next) { return false }
+    s.config.assignment = path.clone()
+    true
+}
+
+priv fn empty_rollback() -> Rollback { Rollback { path: "", checkpoint: 0, dormant: false, reset_reason: "" } }
+
+priv fn preserve_assignment(mut s: State) needs { std.Unsafe } {
+    if !s.rollback.path.is_empty() || s.config.assignment.is_empty() { return }
+    if s.policy.parked {
+        s.rollback = Rollback { path: s.config.assignment.clone(), checkpoint: s.policy.checkpoint, dormant: true, reset_reason: "" }
+    } else if s.worker.handle != 0 && s.worker_role != "apply" && s.status != 0 {
+        let reason = if s.worker_backend == "web-local" { "web-page-recreated" } else if s.worker_backend == "image-local" { "image-redrawn" } else if feather.backend.is_scene(s.worker_backend) { "scene-recreated" } else if feather.backend.is_native(s.worker_backend) { "native-checkpoint-unsupported" } else if feather.backend.is_mpv(s.config.backend) { "mpv-checkpoint-unsupported" } else if s.frame.count == 0 { "checkpoint-unavailable" } else { "" }
+        let checkpoint = if reason.is_empty() { s.frame.pts } else { 0u64 }
+        s.rollback = Rollback { path: s.config.assignment.clone(), checkpoint, dormant: false, reset_reason: reason.clone() }
+    }
+}
+
+priv fn status_slot(s: State, slot: u64) -> u64 needs { std.Unsafe } {
+    if s.status == 0 { 0 } else { feather.win.get(s.status,slot) }
+}
+
+pub fn snapshot(s: State) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.process.Api, feather.ipc.Api } {
+    let w = if s.status == 0 { 0u64 } else { feather.win.get(s.status,1) }
+    let h = if s.status == 0 { 0u64 } else { feather.win.get(s.status,2) }
+    let num = if s.status == 0 { 0u64 } else { feather.win.get(s.status,3) }
+    let den = if s.status == 0 { 0u64 } else { feather.win.get(s.status,4) }
+    let ow = if s.status == 0 { 0u64 } else { feather.win.get(s.status,5) }
+    let oh = if s.status == 0 { 0u64 } else { feather.win.get(s.status,6) }
+    let frames = s.frame.count
+    let pts = s.frame.pts
+    let parent = if s.status == 0 { 0u64 } else { feather.win.get(s.status,8) }
+    let hwnd = if s.status == 0 { 0u64 } else { feather.win.get(s.status,7) }
+    let icon_view = if s.status == 0 { 0u64 } else { feather.win.get(s.status,9) }
+    let requested = if !s.queued_apply.is_empty() { s.queued_apply.clone() } else if s.retirement.mode == "handoff" { s.retirement.path.clone() } else if !s.requested_path.is_empty() { s.requested_path.clone() } else { s.applying_path.clone() }
+    let reattaches = if s.status == 0 { 0u64 } else { feather.win.get(s.status,14) }
+    let application = s.worker_backend == "application-local"
+    let mpv = feather.backend.is_mpv(s.worker_backend)
+    let web = s.worker_backend == "web-local"
+    let native_build = feather.backend.native_build()
+    let video_capability = if native_build { "Media Foundation native video; local SDR and supported audio codecs" } else { "local silent 8-bit SDR: MP4/H.264, MKV/H.264 and WebM/VP9 (Blood VP)" }
+    let scene = feather.backend.is_scene(s.worker_backend)
+    let native = feather.backend.is_native(s.worker_backend)
+    let image = s.worker_backend == "image-local"
+    let available = s.status != 0 && (if web || image || scene || application || native { feather.ipc.Api.wait(s.control[3],0) == 0 } else if mpv { feather.win.get(s.status,16) == 1 } else { (s.frame.flags & 1) != 0 })
+    let ready = if available { std.json.encode(feather.backend.readiness(s.worker_backend)) } else { "null" }
+    let n = if mpv || web || image || scene || application { "null" } else { "${num}" }
+    let d = if mpv || web || image || scene || application { "null" } else { "${den}" }
+    let sw = if mpv || web || image || scene || application { "null" } else if s.status == 0 { "0" } else { "${feather.win.get(s.status,34)}" }
+    let sh = if mpv || web || image || scene || application { "null" } else if s.status == 0 { "0" } else { "${feather.win.get(s.status,35)}" }
+    let f = if scene || native { "${status_slot(s,10)}" } else if mpv || web || image || application { "null" } else { "${frames}" }
+    let p = if scene || native { "${status_slot(s,11)}" } else if mpv || web || image || application { "null" } else { "${pts}" }
+    let proxy = if mpv && s.status != 0 && feather.win.get(s.status,18) == 1 { "${feather.win.get(s.status,11)}" } else { "null" }
+    let polls = if mpv && s.status != 0 { "${feather.win.get(s.status,23)}" } else { "null" }
+    let mask = if s.status == 0 { 0u64 } else { feather.win.get(s.status,26) }
+    let drops = if mpv && (mask & 1) != 0 { "${feather.win.get(s.status,24)}" } else { "null" }
+    let decoder_drops = if mpv && (mask & 2) != 0 { "${feather.win.get(s.status,25)}" } else { "null" }
+    let guards = if mpv && s.status != 0 { "${feather.win.get(s.status,27)}" } else { "null" }
+    let guard_status = if mpv && s.status != 0 { "${feather.win.get(s.status,30)}" } else { "null" }
+    let restored = if s.status == 0 { 0u64 } else { feather.win.get(s.status,32) }
+    let ready_pts = if web || frames == 0 { "null" } else { "${s.frame.first}" }
+    let video_audio_monitor = if s.worker_backend == "native-video" { video_audio_owner(s.status) } else { "" }
+    let video_monitor_enabled = video_audio_monitor.is_empty() || !s.config.mutedVideoMonitors.contains(video_audio_monitor)
+    let demand = "{\"enabled\":${s.policy.enabled},\"reason\":${std.json.encode(feather.demand.label(s.policy.reason))},\"windowEvents\":${s.policy.window_events},\"occlusionScans\":${s.policy.scans},\"manualPause\":${s.policy.user_pause},\"windowMuteRequested\":${status_slot(s,111) == 1},\"windowMuteApplied\":${status_slot(s,112) == 1},\"dormant\":${s.policy.parked},\"checkpointHns\":${s.policy.checkpoint},\"restoreCode\":${restored},\"firstPresentedPtsHns\":${ready_pts}}"
+    let image_width = if image { status_slot(s,34) } else { 0u64 }
+    let image_height = if image { status_slot(s,35) } else { 0u64 }
+    let scaling = if image { "contain-to-primary" } else if native { "cover" } else { "stretch-to-primary" }
+    let native_status = if native { "{\"outputs\":${status_slot(s,74)},\"updatesA\":${status_slot(s,75)},\"drawsA\":${status_slot(s,76)},\"skippedLayersA\":${status_slot(s,100)},\"skippedEffectsA\":${status_slot(s,101)},\"skippedLayersB\":${status_slot(s,102)},\"skippedEffectsB\":${status_slot(s,103)},\"skippedScriptsA\":${status_slot(s,104)},\"skippedScriptsB\":${status_slot(s,105)},\"presentsB\":${status_slot(s,77)},\"ptsB\":${status_slot(s,78)},\"updatesB\":${status_slot(s,79)},\"drawsB\":${status_slot(s,80)},\"decoders\":${status_slot(s,81)},\"transferredFrames\":${status_slot(s,82)},\"loops\":${status_slot(s,83)},\"generationB\":${status_slot(s,84)},\"sharedSceneRaster\":${status_slot(s,85)==1},\"hwndB\":${status_slot(s,86)},\"widthB\":${status_slot(s,87)},\"heightB\":${status_slot(s,88)},\"pausedB\":${status_slot(s,89)==1},\"secondaryAvailable\":${status_slot(s,95)==1},\"assignmentB\":${std.json.encode(s.native_output.assignment)},\"pendingB\":${std.json.encode(s.native_output.pending)},\"errorB\":${std.json.encode(s.native_output.error)}}" } else { "null" }
+    let guard_tick = if mpv && s.status != 0 { "${feather.win.get(s.status,28)}" } else { "null" }
+    "{\"revision\":${s.revision},\"playback\":${std.json.encode(s.state)},\"error\":${std.json.encode(s.error)},\"library\":${std.json.encode(s.config.paths)},\"thumbnails\":${std.json.encode(feather.thumbnails.view(s.thumbnails))},\"thumbnailPid\":${s.thumbnails.child.pid},\"thumbnailBudget\":{\"maxEntries\":64,\"maxDiskBytes\":16777216,\"maxConcurrentHelpers\":1},\"assignment\":${std.json.encode(s.config.assignment)},\"resumeOnStartup\":${s.config.resumeOnStartup},\"sceneFps\":${s.config.sceneFps},\"sceneQuality\":${std.json.encode(s.config.sceneQuality)},\"videoReadMode\":${std.json.encode(s.config.videoReadMode)},\"videoLoopMode\":${std.json.encode(s.config.videoLoopMode)},\"videoAudioOutput\":${s.config.videoAudioOutput},\"videoAudioMonitorId\":${std.json.encode(video_audio_monitor)},\"videoAudioMonitorEnabled\":${video_monitor_enabled},\"powerPlayback\":${std.json.encode(s.config.powerPlayback)},\"windowPlayback\":${std.json.encode(s.config.windowPlayback)},\"controllerPid\":${feather.win.Api.pid()},\"uiPid\":${s.ui.pid},\"workerPid\":${s.worker.pid},\"workerGeneration\":${s.worker_generation},\"workerRole\":${std.json.encode(s.worker_role)},\"rollbackCheckpointHns\":${s.rollback.checkpoint},\"resourcePolicy\":${demand},\"readyLevel\":${ready},\"backend\":${std.json.encode(s.config.backend)},\"activeBackend\":${std.json.encode(s.worker_backend)},\"native\":${native_status},\"weVideoAudioActive\":${feather.backend.is_we_video(s.worker_backend) && status_slot(s,68) == 1},\"applicationPid\":${if application { status_slot(s,69) } else { 0u64 }},\"applicationHwnd\":${if application { status_slot(s,70) } else { 0u64 }},\"applicationCooperativePause\":${application && status_slot(s,71) == 1},\"sceneAppliedRevision\":${if scene { status_slot(s,62) } else { 0u64 }},\"sceneSettingsRevision\":${if scene { status_slot(s,61) } else { 0u64 }},\"sceneLiveUpdates\":${if scene { status_slot(s,65) } else { 0u64 }},\"sceneGraphBuilds\":${if scene { status_slot(s,66) } else { 0u64 }},\"scenePersistedRevision\":${s.settings_edits.persisted},\"sceneSettingsPending\":${s.settings_edits.revision != 0 || !s.settings_edits.queued.is_empty() || s.settings_edits.restore},\"sceneSettingsError\":${std.json.encode(s.settings_edits.error)},\"sceneRejectedRevision\":${if scene { status_slot(s,64) } else { 0u64 }},\"wallpaperSettingsPending\":${s.settings_edits.revision != 0 || !s.settings_edits.queued.is_empty() || s.settings_edits.restore},\"wallpaperSettingsError\":${std.json.encode(s.settings_edits.error)},\"wallpaperPersistedRevision\":${s.settings_edits.persisted},\"weVideoSchemeRgb\":${if feather.backend.is_we_video(s.worker_backend) && status_slot(s,62)>0 { "${status_slot(s,73)}" } else { "null" }},\"weVideoVolume\":${if feather.backend.is_we_video(s.worker_backend) && status_slot(s,62)>0 { "${status_slot(s,67)}" } else { "null" }},\"webAppliedRevision\":${if web { status_slot(s,62) } else { 0u64 }},\"webSettingsRevision\":${if web { status_slot(s,61) } else { 0u64 }},\"backends\":${feather.backend.catalog()},\"sourceLeasePolicy\":\"held-source-and-ancestor-handles; reparse-unsupported\",\"sourceLeaseCount\":${s.leases.len()},\"workerControlBase\":${std.json.encode(s.control_base)},\"handoffPolicy\":\"validate-then-stop-before-start-with-rollback-rebuild\",\"transition\":${std.json.encode(s.transition)},\"requestedPath\":${std.json.encode(requested)},\"validationPid\":${s.validation.pid},\"recovery\":{\"attempts\":${s.recovery_attempts},\"maxConsecutiveAttempts\":2,\"resetAfterReadyMs\":30000,\"timelineReset\":${s.timeline_reset},\"timelineResetReason\":${std.json.encode(s.reset_reason)},\"checkpointHns\":${if s.recovery_checkpoint_valid { "${s.recovery_checkpoint}" } else { "null" }},\"gpuFault\":{\"generation\":${s.gpu_fault.generation},\"stage\":${s.gpu_fault.phase},\"hresult\":${s.gpu_fault.hr},\"removedReason\":${s.gpu_fault.removed},\"adapterLuidHigh\":${s.gpu_fault.luid_high},\"adapterLuidLow\":${s.gpu_fault.luid_low}},\"recoverableReasonCodes\":[70,76,77,82],\"heartbeatTimeoutMs\":5000,\"hostChangeReason\":${s.host_reason}},\"pausePolicy\":${std.json.encode(feather.backend.pause_policy(s.worker_backend))},\"source\":{\"width\":${w},\"height\":${h},\"fpsNum\":${n},\"fpsDen\":${d}},\"output\":{\"width\":${ow},\"height\":${oh},\"scaling\":\"${scaling}\",\"imageWidth\":${image_width},\"imageHeight\":${image_height},\"swapChainWidth\":${sw},\"swapChainHeight\":${sh},\"monitorHandle\":${status_slot(s,43)},\"dpi\":${status_slot(s,44)},\"refreshHzNominal\":${status_slot(s,45)},\"outputAdapterKnown\":${status_slot(s,57)==1},\"outputAdapterLuidLow\":${status_slot(s,55)},\"outputAdapterLuidHigh\":${status_slot(s,56).to_u32().to_i32()},\"renderAdapterLuidLow\":${status_slot(s,40)},\"renderAdapterLuidHigh\":${status_slot(s,41).to_u32().to_i32()}},\"observed\":{\"frameSnapshotAvailable\":${s.frame.valid},\"frameSequence\":${s.frame.sequence},\"pauseAcknowledged\":${if web || image || scene || application || native { s.state == "paused" } else { (s.frame.flags & 2)!=0 }},\"gpuDrained\":${(s.frame.flags & 4)!=0},\"loopGaps\":{\"count\":${s.frame.loops},\"minimumUs\":${s.frame.min_gap},\"maximumUs\":${s.frame.max_gap},\"sumUs\":${s.frame.sum_gap},\"lastUs\":${s.frame.last_gap},\"overOneAndHalfIntervals\":${s.frame.over_target}},\"presentReturnedCount\":${f},\"lastPtsHns\":${p},\"displayedFps\":null,\"mpvTimePosProxyHns\":${proxy},\"statusPolls\":${polls},\"mpvFrameDropCount\":${drops},\"mpvDecoderFrameDropCount\":${decoder_drops},\"backendGuardChecks\":${guards},\"backendGuardStatus\":${guard_status},\"backendGuardLastTickMs\":${guard_tick},\"lastBackendGuardFailureCode\":${s.guard_failure}},\"desktop\":{\"hwnd\":${hwnd},\"parentHwnd\":${parent},\"iconViewHwnd\":${icon_view},\"iconHostHwnd\":${status_slot(s,46)},\"shellPid\":${status_slot(s,58)},\"reattachCount\":${reattaches}},\"capabilities\":{\"video\":${std.json.encode(video_capability)},\"audio\":${native_build},\"hdr\":false,\"scene\":${(feather.backend.dependency_error("scene-local").is_empty())},\"webWallpaper\":true,\"imageWallpaper\":\"local PNG and JPEG SDR\",\"multipleDisplays\":${native_build},\"targetFps\":${feather.backend.native_build()},\"fitCover\":false,\"qualityPolicy\":${std.json.encode(feather.backend.quality(if s.worker_backend.is_empty() { s.config.backend.clone() } else { s.worker_backend.clone() }))}}}"
+}
+
+priv fn response(s: State, id: str, ok: bool, event: str, error: str) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.process.Api, feather.ipc.Api } {
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"ok\":${ok},\"event\":${std.json.encode(event)},\"error\":${std.json.encode(error)},\"state\":${snapshot(s)}}"
+}
+
+priv fn answer(box: u64, reply: str) needs { std.Unsafe, feather.win.Api, feather.ipc.Api } {
+    feather.win.put(box,1,feather.win.blob(reply))
+    let _ = feather.ipc.Api.signal(feather.win.get(box,2))
+}
+
+priv fn remember(mut s: State, id: str, request: str, reply: str) {
+    if s.seen.len() >= 64 { s.seen = [] }
+    s.seen.push(Seen { id: id.clone(), request: request.clone(), response: reply.clone() })
+}
+
+priv fn property_page(snapshot: PropertySnapshot, offset: u64) -> str {
+    let json = snapshot.json
+    if offset >= json.len() || (json.byte(offset) & 0xc0) == 0x80 { return "" }
+    let limit = offset + 96 * 1024
+    let end = if limit < json.len() { limit } else { json.len() }
+    while end < json.len() && (json.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    let next = if end < json.len() { "${end}" } else { "null" }
+    ",\"pageToken\":${std.json.encode(snapshot.token)},\"pageChunk\":${std.json.encode(json[offset..end])},\"nextPageOffset\":${next}"
+}
+
+// Owned read handles deny normal Windows writes/deletes from validation through
+// playback/recovery. Catalog paths are metadata; only live transitions hold files.
+pub fn ensure_source(mut s: State, path: str) -> bool needs { std.Unsafe, feather.source.Native, feather.win.Api } {
+    for item in s.leases { if item.path == path { return true } }
+    let lease = feather.source.acquire(path)
+    if lease.handle == 0 { return false }
+    s.leases.push(move lease)
+    true
+}
+
+pub fn prune_sources(mut s: State) needs { feather.win.Api } {
+    // The stop transaction keeps both sources alive until their processes exit.
+    if s.state == "retiring" { return }
+    let keep = Vec.new<feather.source.Lease>()
+    for item in s.leases {
+        let retained = s.rollback.path == item.path ||
+            (s.worker.handle != 0 && (s.config.assignment == item.path || s.applying_path == item.path || s.active_manifest == item.path)) ||
+            (s.worker.handle != 0 && (s.native_output.assignment == item.path || s.native_output.entry == item.path ||
+                s.native_output.pending == item.path || s.native_output.pending_entry == item.path)) ||
+            (s.validation.handle != 0 && (s.requested_path == item.path || s.validation_manifest == item.path)) ||
+            s.queued_apply == item.path ||
+            ((s.recovery_at != 0 || s.policy.parked) && s.config.assignment == item.path)
+        if retained { keep.push(feather.source.Lease { path: item.path.clone(), handle: item.handle, directories: item.directories.clone() }) } else { feather.source.close(item) }
+    }
+    s.leases = keep
+}
+
+pub fn close_sources(mut s: State) needs { feather.win.Api } {
+    for item in s.leases { feather.source.close(item) }
+    s.leases = []
+}
+
+priv fn close_validation(mut s: State) needs { feather.win.Api } {
+    let _ = feather.win.Api.close(s.validation.handle)
+    if s.validation_settings != 0 { let _ = feather.win.Api.close(s.validation_settings) }
+    s.validation_settings = 0
+    s.validation = feather.process.empty()
+    s.validation_manifest = ""
+    s.requested_path = ""
+}
+
+priv fn clear_video(mut s: State) needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    s.frame = feather.frame_status.empty()
+    s.trim_due = 0
+    s.control_base = ""; s.worker_backend = ""; s.active_manifest = ""
+    s.settings_edits = settings_edits()
+    s.native_output = NativeOutput {}
+    if s.status != 0 { let _ = feather.process.Api.unmap(s.status); s.status = 0 }
+    for i in 0..7u64 { if s.control[i] != 0 { let _ = feather.win.Api.close(s.control[i]); s.control[i] = 0 } }
+    s.state = "stopped"
+    s.revision += 1
+}
+
+priv fn begin_retirement(mut s: State, mode: str) needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    if s.state != "retiring" { s.retirement.previous = s.state.clone() }
+    s.retirement.mode = mode.clone()
+    s.state = "retiring"
+    s.revision += 1
+    if feather.process.Api.timer(s.hwnd,1,25,0) == 0 {
+        feather.win.log("retirement-timer-unavailable; fail-stop owned controller job")
+        feather.win.Api.exit(75)
+    }
+}
+
+priv fn retire_video(mut s: State) needs { feather.win.Api, feather.ipc.Api } {
+    if s.worker.handle != 0 && s.retirement.worker_due == 0 {
+        s.retirement.forced = false
+        s.retirement.worker_due = feather.win.Api.tick()+4000
+        let _ = feather.ipc.Api.signal(s.control[1])
+    }
+}
+
+priv fn retire_validation(mut s: State) needs { feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    if s.validation.handle != 0 && s.retirement.validation_due == 0 {
+        s.retirement.validation_due = feather.win.Api.tick()+2000
+        let _ = feather.process.Api.terminate(s.validation.handle,72)
+    }
+}
+
+priv fn begin_stop(mut s: State, persist: bool) needs { std.Unsafe, feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    s.retirement.persist = s.retirement.persist || persist
+    if s.retirement.mode == "stop" { return }
+    begin_retirement(mut s,"stop")
+    s.transition = "stopping"
+    retire_video(mut s)
+    retire_validation(mut s)
+}
+
+priv fn advance_retirement(mut s: State) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    let now = feather.win.Api.tick()
+    if s.retirement.validation_due != 0 {
+        if feather.ipc.Api.wait(s.validation.handle,0) == 0 {
+            close_validation(mut s)
+            s.retirement.validation_due = 0
+        } else if now >= s.retirement.validation_due {
+            feather.win.log("validation-retirement-unproved; fail-stop owned controller job")
+            feather.win.Api.exit(75)
+        }
+    }
+    if s.retirement.worker_due != 0 {
+        if feather.ipc.Api.wait(s.worker.handle,0) == 0 {
+            let _ = feather.win.Api.close(s.worker.handle)
+            s.worker = feather.process.empty()
+            s.retirement.worker_due = 0
+        } else if now >= s.retirement.worker_due {
+            if s.retirement.forced {
+                feather.win.log("worker-retirement-unproved; fail-stop owned controller job")
+                feather.win.Api.exit(75)
+            }
+            feather.win.log("worker-stop-timeout pid=${s.worker.pid}; terminate owned process")
+            let _ = feather.process.Api.terminate(s.worker.handle,71)
+            s.retirement.forced = true
+            s.retirement.worker_due = now+2000
+        }
+    }
+    if s.retirement.worker_due != 0 || s.retirement.validation_due != 0 { return }
+    let mode = s.retirement.mode.clone()
+    s.retirement.mode = ""
+    let _ = feather.process.Api.timer(s.hwnd,1,if s.quit_at == 0 { 200u32 } else { 25u32 },0)
+    if mode == "dormant" {
+        if s.policy.window_events && s.ui.handle == 0 && s.thumbnails.child.handle == 0 && s.validation.handle == 0 {
+            let _ = feather.process.Api.timer(s.hwnd,1,5000,0)
+        }
+        clear_video(mut s)
+        s.state = "dormant"; s.transition = "demand-dormant"; s.worker_role = ""
+        return
+    }
+    if mode == "failure" { finish_worker_failure(mut s,s.retirement.failure); return }
+    if mode == "handoff" || mode == "supersede" {
+        clear_video(mut s)
+        s.applying_path = ""
+        let path = s.retirement.path.clone()
+        s.retirement.path = ""
+        if !s.queued_apply.is_empty() {
+            // Keep the committed source for rollback while the newest Apply validates.
+            s.state = "loading"
+            return
+        }
+        let error = start_worker(mut s,path,0,"apply")
+        if !error.is_empty() {
+            s.error = "replacement-start-failed-${error}; failed=${path}"
+            feather.win.log(s.error)
+            worker_failed(mut s,80)
+        }
+        return
+    }
+    if mode == "validation-cancel" || mode == "validation-timeout" {
+        s.state = s.retirement.previous.clone(); s.revision += 1
+        if mode == "validation-timeout" { reject_validation(mut s,79,true) }
+        return
+    }
+    s.requested_path = ""
+    s.retirement.path = ""
+    s.policy.parked = false; s.policy.user_pause = false; s.policy.checkpoint = 0
+    s.recovery_at = 0; s.recovery_attempts = 0; s.rollback = empty_rollback(); s.applying_path = ""; s.transition = "idle"; s.resume_paused = false
+    s.worker_role = ""; s.timeline_reset = false; s.reset_reason = ""; s.recovery_checkpoint_valid = false
+    clear_video(mut s)
+    close_sources(mut s)
+    let saved = !s.retirement.persist || save_assignment(mut s,"")
+    s.error = if saved { "" } else { "config-save-failed" }
+    s.retirement.persist = false
+    let replies = Vec.new<StopReply>()
+    for pending in s.retirement.replies {
+        replies.push(StopReply { id: pending.id.clone(), request: pending.request.clone(), box: pending.box })
+    }
+    s.retirement.replies = []
+    for pending in replies {
+        let reply = response(s,pending.id,saved,if saved { "stopped" } else { "error" },s.error)
+        remember(mut s,pending.id,pending.request,reply)
+        answer(pending.box,reply)
+    }
+    if s.quit_at != 0 { s.quit_at = now+400 }
+}
+
+priv fn named_event(base: str, suffix: str) -> u64 needs { feather.process.Api, feather.win.Api } {
+    let name = feather.win.wide("${base}${suffix}")
+    defer { let _ = feather.win.Api.free(name) }
+    feather.process.Api.event(0,if suffix == ".resume" { 0 } else { 1 },0,name)
+}
+
+priv fn playback_backend(kind: str, image: bool, configured: str) -> str needs { std.Unsafe, feather.win.Api, feather.process.Api } {
+    if kind == "web" { "web-local" }
+    else if kind == "scene" { "scene-local" }
+    else if kind == "application" { "application-local" }
+    else if image { "image-local" }
+    else if feather.backend.native_build() { "native-video" }
+    else if kind == "video" && feather.backend.dependency_error("we-video").is_empty() { "we-video" }
+    else { configured.clone() }
+}
+
+priv fn application_approved(s: State, path: str, executable: str) -> bool needs { feather.source.Native } {
+    for lease in s.leases {
+        if lease.path != executable { continue }
+        let identity = feather.source.identity(lease.handle)
+        if identity.is_empty() { return false }
+        for signature in s.approved_applications {
+            if signature.path == path && signature.executable == executable && signature.identity == identity { return true }
+        }
+    }
+    false
+}
+
+priv fn approve_application(mut s: State, path: str) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, std.sys.Fs } {
+    let project = feather.wallpaper.read(path)
+    if project.kind != "application" { return "application-project-required" }
+    let executable = feather.source.acquire(project.entry)
+    defer feather.source.close(executable)
+    if executable.handle == 0 { return "application-executable-lease-unavailable" }
+    let identity = feather.source.identity(executable.handle)
+    if identity.is_empty() { return "application-executable-identity-unavailable" }
+    let approvals = Vec.new<ApplicationApproval>()
+    for old in s.approved_applications {
+        if old.path != path && approvals.len() < 127 { approvals.push(old.clone()) }
+    }
+    approvals.push(ApplicationApproval { path: path.clone(), executable: project.entry.clone(), identity })
+    s.approved_applications = approvals
+    ""
+}
+
+priv fn start_worker(mut s: State, path: str, checkpoint: u64, role: str) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    if s.worker.handle != 0 { return "previous-worker-still-owned" }
+    s.worker_role = role.clone()
+    let project_source = feather.wallpaper.is_web(path)
+    let project = if project_source { feather.wallpaper.read(path) } else { feather.wallpaper.empty_project() }
+    let kind = project.kind.clone()
+    if project_source && kind.is_empty() { return "wallpaper-project-unavailable-or-invalid" }
+    let web = kind == "web"
+    let scene = kind == "scene"
+    let application = kind == "application"
+    let external_entry = kind == "video" || application
+    let input = if external_entry { project.entry.clone() } else { path.clone() }
+    let image = is_image(path)
+    let backend = playback_backend(kind,image,s.config.backend)
+    let dependency = feather.backend.dependency_error(backend)
+    if !dependency.is_empty() { return dependency }
+    if !ensure_source(mut s,path) { return "source-or-ancestor-lock-unavailable-or-reparse-unsupported" }
+    if project_source && project.manifest != path && !ensure_source(mut s,project.manifest) { return "wallpaper-base-lease-unavailable" }
+    if backend == "native-scene" && !ensure_source(mut s,project.entry) { return "native-scene-entry-lease-unavailable" }
+    if external_entry && !ensure_source(mut s,input) { return "wallpaper-entry-lease-unavailable" }
+    if application && !application_approved(s,path,input) { return "application-confirmation-required" }
+    let args = Vec.new<str>()
+    args.push(if backend == "native-scene" { "desktop-scene" } else if backend == "native-video" { "desktop-video" } else if image { "image" } else if application { "application" } else if backend == "we-video" { "we-desktop" } else { "desktop" })
+    let properties = "{}"
+    if web {
+        let root = try { std.path.parent(project.manifest)? } catch { std.NotFound { .. } => { return "invalid-web-root" } }
+        let entry = project.entry.replace("\\","/")
+        if !entry.starts_with("${root}/") { return "invalid-web-entry" }
+        args.push(root.clone())
+        args.push(entry[root.len()+1..entry.len()].clone())
+        properties = feather.wallpaper.web_payload(feather.wallpaper.current(project,s.config.webSettings,path),project.preset)
+    } else {
+        args.push(if scene || (project_source && backend == "native-video") { project.manifest.clone() } else { input.clone() })
+        if scene {
+            properties = feather.wallpaper.payload(feather.wallpaper.current(project,s.config.webSettings,path))
+        }
+    }
+    s.worker_backend = backend.clone()
+    s.active_manifest = if external_entry { input.clone() } else { project.manifest.clone() }
+    s.stable_since = 0
+    s.applying_path = path.clone()
+    s.worker_generation += 1
+    let base = "Local\\FeatherNext.worker.${feather.win.Api.pid()}.${s.worker_generation}.${feather.win.Api.tick()}"
+    s.control_base = base.clone()
+    for i in 1u64..6u64 { s.control[i] = named_event(base,if i == 1 { ".stop" } else if i == 2 { ".pause" } else if i == 3 { ".ready" } else if i == 4 { ".paused" } else { ".resume" }) }
+    let name = feather.win.wide("${base}.status")
+    let mapping_size = if scene || web { feather.backend.settings_mapping_size(backend) } else { 4096u32 }
+    s.control[0] = feather.process.Api.mapping(0xffffffffffffffff,0,4,0,mapping_size,name)
+    let _ = feather.win.Api.free(name)
+    if s.control[0] != 0 { s.status = feather.process.Api.map(s.control[0],0xf001f,0,0,mapping_size.to_u64()) }
+    let frame_name = feather.win.wide("${base}.frame")
+    s.control[6] = feather.process.Api.mutex(feather.ipc.Security { size: 24, descriptor: 0, inherit: 0 },0,frame_name)
+    let _ = feather.win.Api.free(frame_name)
+    for i in 0..7u64 { if s.control[i] == 0 || s.status == 0 { clear_video(mut s); return "control-resource-allocation" } }
+    s.policy.pause_trimmed = false
+    if backend == "native-scene" {
+        publish_scene_fps(s.status,s.config.sceneFps)
+        feather.win.put(s.status,113,scene_quality_mask(s.config.sceneQuality))
+    }
+    if backend == "native-video" { feather.win.put(s.status,110,if s.config.videoReadMode == "frommemory" { 1 } else { 0 }) }
+    if backend == "native-video" {
+        feather.win.put(s.status,119,video_loop_mode(s.config.videoLoopMode))
+        publish_video_audio_output(s.status,s.config.videoAudioOutput)
+        let monitor_mutes = std.json.encode(s.config.mutedVideoMonitors)
+        if monitor_mutes.len() > 2048 { clear_video(mut s); return "video-audio-monitor-limit" }
+        write_video_monitor_mutes(s.status,monitor_mutes)
+    }
+    feather.win.put(s.status,31,checkpoint)
+    feather.win.put(s.status,111,if feather.demand.muted(s.policy,s.config.windowPlayback.clone()) { 1 } else { 0 })
+    feather.win.put(s.status,36,if s.fit_output { 1 } else { 0 })
+    if feather.backend.is_we_video(backend) {
+        let video = feather.wallpaper.video_properties(project,backend == "native-video")
+        let settings = feather.wallpaper.current(video,s.config.webSettings,path)
+        publish_video_settings(s.status,settings)
+    }
+    args.push(base)
+    if feather.backend.is_native(backend) && s.policy.testing { args.push("--test") }
+    if web || scene {
+        if properties.len() > feather.backend.settings_capacity(backend) { clear_video(mut s); return "wallpaper-settings-limit" }
+        if !feather.wallpaper.publish(s.status,s.control[6],properties) { clear_video(mut s); return "wallpaper-settings-publish-failed" }
+    }
+    if web {
+        let index = 0u64
+        for i in 0..s.config.paths.len() { if s.config.paths[i] == path { index = i; break } }
+        args.push(std.path.join(feather.win.exe_dir(),"data/web-profile/${index}"))
+        if !project.web_audio_supported { args.push("--disable-audio-capture") }
+        if s.policy.testing { args.push("--test") }
+    }
+    s.worker = feather.process.spawn(s.job,feather.backend.executable(backend),args,"worker-${s.revision}.log")
+    if s.worker.handle == 0 { clear_video(mut s); return "worker-spawn-failed" }
+    s.worker_started = feather.win.Api.tick()
+    let _ = feather.process.Api.timer(s.hwnd,1,200,0)
+    s.state = "loading"
+    s.applying_path = path.clone()
+    s.revision += 1
+    feather.win.log("worker loading path=${path} pid=${s.worker.pid}")
+    ""
+}
+
+priv fn start_handoff(mut s: State, path: str) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    preserve_assignment(mut s)
+    s.policy.parked = false; s.policy.checkpoint = 0; s.policy.pause_trimmed = false
+    s.resume_paused = false
+    s.transition = "starting"
+    s.retirement.path = path.clone()
+    begin_retirement(mut s,"handoff")
+    retire_video(mut s)
+    advance_retirement(mut s)
+}
+
+pub fn apply(mut s: State, path: str) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    let project_source = feather.wallpaper.is_web(path)
+    if !valid_path(path) && !project_source { return "unsupported-path-or-extension" }
+    let project = if project_source { feather.wallpaper.read(path) } else { feather.wallpaper.empty_project() }
+    let kind = project.kind.clone()
+    if project_source && kind.is_empty() { return "wallpaper-project-unavailable-or-invalid" }
+    let web = kind == "web"
+    let scene = kind == "scene"
+    let application = kind == "application"
+    let external_entry = kind == "video" || application
+    let input = if external_entry { project.entry.clone() } else { path.clone() }
+    let image = is_image(path)
+    let backend = playback_backend(kind,image,s.config.backend)
+    if backend == "mpv-high" && !has_suffix(input,".mp4") {
+        return if has_suffix(input,".mkv") { "matroska-requires-blood-vp" } else { "webm-requires-blood-vp" }
+    }
+    let wide = feather.win.wide(path)
+    let attrs = feather.process.Api.attrs(wide)
+    let _ = feather.win.Api.free(wide)
+    if attrs == 0xffffffff { return "file-not-found-or-unavailable" }
+    if (attrs & 0x10) != 0 { return "source-not-regular-file" }
+    let dependency = feather.backend.dependency_error(backend)
+    if !dependency.is_empty() { return dependency }
+    if !ensure_source(mut s,path) { return "source-or-ancestor-lock-unavailable-or-reparse-unsupported" }
+    if s.state == "loading" && s.worker.handle != 0 {
+        s.queued_apply = path.clone()
+        begin_retirement(mut s,"supersede")
+        retire_video(mut s)
+        retire_validation(mut s)
+        return ""
+    }
+    if s.validation.handle != 0 {
+        s.queued_apply = path.clone()
+        begin_retirement(mut s,"validation-cancel")
+        retire_validation(mut s)
+        return ""
+    }
+    s.recovery_at = 0; s.recovery_attempts = 0; s.error = ""; s.timeline_reset = false; s.reset_reason = ""; s.recovery_checkpoint_valid = false
+    if web {
+        if project.entry.is_empty() { return "web-project-unavailable-or-invalid" }
+        start_handoff(mut s,path)
+        return ""
+    }
+    if image { start_handoff(mut s,path); return "" }
+    let validation_args = Vec.new<str>()
+    let native_video_validation = if s.config.videoReadMode == "frommemory" { "validate-vmem" } else { "validate-video" }
+    validation_args.push(if backend == "native-scene" { "validate-scene" } else if backend == "native-video" { native_video_validation } else if application { "validate-application" } else if backend == "we-video" { "we-validate" } else { "validate" })
+    validation_args.push(if scene || (project_source && backend == "native-video") { project.manifest.clone() } else { input.clone() })
+    if external_entry && !ensure_source(mut s,input) { return "wallpaper-entry-lease-unavailable" }
+    if application && !application_approved(s,path,input) { return "application-confirmation-required" }
+    if scene {
+        if backend == "native-scene" && !ensure_source(mut s,project.entry) { return "native-scene-entry-lease-unavailable" }
+        if project.manifest != path && !ensure_source(mut s,project.manifest) { return "wallpaper-base-lease-unavailable" }
+        let payload = feather.wallpaper.payload(feather.wallpaper.current(project,s.config.webSettings,path))
+        if payload.len() > feather.backend.settings_capacity(backend) { return "wallpaper-settings-limit" }
+        if feather.process.quote(payload).len() + project.manifest.len() * 2 > 30000 { return "scene-settings-command-line-limit" }
+        validation_args.push(payload)
+    }
+    let validator = if scene || application || feather.backend.is_we_video(backend) { feather.backend.executable(backend) } else { "Feather.Video.exe" }
+    s.validation = feather.process.spawn(s.job,validator,validation_args,"validate-${s.revision}.log")
+    if s.validation.handle == 0 { close_validation(mut s); return "validation-spawn-failed" }
+    s.validation_manifest = if external_entry { input.clone() } else { project.manifest.clone() }
+    s.requested_path = path.clone(); s.validation_started = feather.win.Api.tick(); s.transition = "validating"
+    if s.worker.handle == 0 && !s.policy.parked { s.state = "loading" }
+    let _ = feather.process.Api.timer(s.hwnd,1,200,0)
+    s.revision += 1
+    feather.win.log("validation-start pid=${s.validation.pid} path=${path}; existing-worker=${s.worker.pid}")
+    ""
+}
+
+pub fn recoverable(code: u32, attempts: u32) -> bool { (code == 70 || code == 76 || code == 77 || code == 82) && attempts < 2 }
+
+priv fn gpu_fault(mut s: State) needs { std.Unsafe, feather.win.Api } {
+    if s.status == 0 || feather.win.get(s.status,39) == 0 { return }
+    let fault = GpuFault { generation: s.worker_generation, phase: feather.win.get(s.status,39),
+        hr: feather.win.get(s.status,37).to_u32().to_i32(), removed: feather.win.get(s.status,38).to_u32().to_i32(),
+        luid_high: feather.win.get(s.status,41).to_u32().to_i32(), luid_low: feather.win.get(s.status,40).to_u32() }
+    feather.win.log("gpu-worker-fault generation=${fault.generation} phase=${fault.phase} HRESULT=${fault.hr} removedReason=${fault.removed} adapterLuidHigh=${fault.luid_high} adapterLuidLow=${fault.luid_low}")
+    s.gpu_fault = fault
+}
+
+priv fn recovery_checkpoint(mut s: State, code: u32) needs { std.Unsafe } {
+    if code == 82 || s.worker_backend == "web-local" || s.worker_backend == "image-local" || feather.backend.is_scene(s.worker_backend) || s.worker_backend == "application-local" || feather.backend.is_mpv(s.worker_backend) || feather.backend.is_native(s.worker_backend) { s.recovery_checkpoint_valid = false; return }
+    if s.frame.count > 0 {
+        s.recovery_checkpoint = s.frame.pts
+        s.recovery_checkpoint_valid = true
+    } else if s.worker_role == "demand" {
+        s.recovery_checkpoint = s.policy.checkpoint
+        s.recovery_checkpoint_valid = true
+    } else if s.worker_role != "recovery" { s.recovery_checkpoint_valid = false }
+}
+
+priv fn worker_failed(mut s: State, code: u32) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    if s.worker.handle == 0 { finish_worker_failure(mut s,code); return }
+    begin_retirement(mut s,"failure")
+    s.retirement.failure = code
+    retire_video(mut s)
+    advance_retirement(mut s)
+}
+
+priv fn start_rollback(mut s: State) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    if s.rollback.dormant {
+        // Preserve the parked assignment until its normal demand event wakes it.
+        s.policy.checkpoint = s.rollback.checkpoint
+        s.policy.parked = true
+        s.rollback = empty_rollback()
+        s.state = "dormant"; s.transition = "rollback-dormant"; s.worker_role = ""
+        s.revision += 1
+        return
+    }
+    let path = s.rollback.path.clone()
+    let checkpoint = s.rollback.checkpoint
+    s.reset_reason = s.rollback.reset_reason.clone()
+    s.timeline_reset = !s.reset_reason.is_empty()
+    s.transition = "rollback-rebuild"
+    let error = start_worker(mut s,path,checkpoint,"rollback")
+    if !error.is_empty() { fail_rollback(mut s,error) }
+}
+
+priv fn fail_rollback(mut s: State, error: str) needs { std.Unsafe, feather.win.Api } {
+    s.error = "rollback-failed-${error}; cause=${s.error}"
+    feather.win.log(s.error)
+    s.rollback = empty_rollback(); s.applying_path = ""; s.worker_role = ""; s.resume_paused = false
+    s.state = "error"; s.transition = "rollback-failed"; s.revision += 1
+}
+
+priv fn finish_worker_failure(mut s: State, code: u32) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    if s.status != 0 && feather.backend.is_mpv(s.config.backend) && feather.win.get(s.status,29) != 0 { s.guard_failure = feather.win.get(s.status,29) }
+    let was_paused = s.policy.user_pause || s.resume_paused
+    let recovery_start = s.worker_role == "recovery" || s.worker_role == "demand"
+    let failed_rollback = s.worker_role == "rollback"
+    let was_loading = !s.applying_path.is_empty()
+    let failed_path = s.applying_path.clone()
+    let stable = s.stable_since != 0 && feather.win.Api.tick()-s.stable_since >= 30000
+    let starting_committed = s.worker_role == "apply" && failed_path == s.config.assignment
+    if code == 70 || code == 77 { gpu_fault(mut s) }
+    if code == 76 && s.status != 0 {
+        s.host_reason = feather.win.get(s.status,47)
+        feather.win.log("desktop-generation-lost generation=${s.worker_generation} reason=${s.host_reason}")
+    }
+    if recoverable(code,0) { recovery_checkpoint(mut s,code) }
+    if s.validation.handle != 0 && !was_loading { preserve_assignment(mut s) }
+    s.stable_since = 0
+    clear_video(mut s)
+    s.applying_path = ""; s.worker_role = ""
+    if failed_rollback { fail_rollback(mut s,"worker-${code}"); return }
+    s.error = if code == 80 { s.error.clone() } else if code == 86 { "config-save-failed; previous assignment retained" } else if code == 84 { "worker-control-timeout; worker stopped; assignment retained" } else if code == 85 { "mpv-library-missing-or-mismatched; prepare matching local library" } else if code == 82 { "worker-heartbeat-timeout; supervisor reason82; same-backend bounded recovery" } else if code == 77 { "gpu-device-lost; worker retired; see GPU fault metadata" } else if code == 79 && feather.backend.is_mpv(s.config.backend) { "backend-policy-violation; retired worker; no automatic fallback" } else if code == 97 { "unsupported-image-or-draw-failed; see worker log" } else if code == 24 { "unsupported-media-or-desktop; see worker log" } else { "worker-exited-${code}; see worker log" }
+    feather.win.log(s.error)
+    if s.validation.handle != 0 { s.state = "loading"; s.transition = "validating"; return }
+    if !s.rollback.path.is_empty() {
+        if code != 80 && code != 86 { s.error = "replacement-failed-${code}; failed=${failed_path}" }
+        start_rollback(mut s)
+        return
+    }
+    let now = feather.win.Api.tick()
+    if stable { s.recovery_attempts = 0; s.recovery_window = now }
+    let retry_class = recoverable(code,0) || (code == 78 && recovery_start)
+    if (!was_loading || recovery_start || starting_committed) && s.quit_at == 0 && !s.config.assignment.is_empty() && retry_class && s.recovery_attempts < 2 {
+        if s.recovery_window == 0 { s.recovery_window = now }
+        s.host_wait_until = if code == 76 { now+12000 } else { 0u64 }
+        s.recovery_attempts += 1; s.recovery_at = now+1000*s.recovery_attempts.to_u64(); s.resume_paused = was_paused
+        s.state = "recovering"; s.transition = "recovery-wait"; s.timeline_reset = !s.recovery_checkpoint_valid
+        s.reset_reason = if s.recovery_checkpoint_valid { "" } else if code == 82 { "heartbeat-restarts-timeline" } else if feather.backend.is_native(s.worker_backend) { "native-checkpoint-unsupported" } else if feather.backend.is_mpv(s.config.backend) { "mpv-checkpoint-unsupported" } else { "checkpoint-unavailable" }
+        let _ = feather.process.Api.timer(s.hwnd,1,200,0)
+    } else { s.state = "error"; s.transition = if retry_class && s.recovery_attempts >= 2 { "recovery-exhausted" } else { "worker-error" } }
+    s.revision += 1
+}
+
+pub fn open_ui(mut s: State) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.process.Api, feather.ipc.Api } {
+    let _ = feather.process.Api.timer(s.hwnd,1,200,0)
+    if s.ui.handle != 0 && feather.ipc.Api.wait(s.ui.handle,0) != 0 {
+        // Existing UI receives a focus request through its session event (user action only).
+        if s.ui_focus != 0 { let _ = feather.ipc.Api.signal(s.ui_focus) }
+        return
+    }
+    if s.ui.handle != 0 { let _ = feather.win.Api.close(s.ui.handle); s.ui = feather.process.empty() }
+    if s.ui_close != 0 { let _ = feather.win.Api.close(s.ui_close); s.ui_close = 0 }
+    if s.ui_focus != 0 { let _ = feather.win.Api.close(s.ui_focus); s.ui_focus = 0 }
+    let base = "Local\\FeatherNext.ui.${feather.win.Api.pid()}.${feather.win.Api.tick()}"
+    s.ui_close = named_event(base,".close")
+    s.ui_focus = named_event(base,".focus")
+    s.ui_started = feather.win.Api.tick()
+    s.ui = feather.process.spawn(s.job,"Feather.UI.exe",["--ui",if s.hidden_ui { "--hidden" } else { "--visible" },base],"")
+}
+
+priv fn reconcile_demand(mut s: State) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs, feather.demand.Api, feather.occlusion.Api } {
+    if s.quit_at != 0 || s.state == "retiring" { return }
+    let now = feather.win.Api.tick()
+    let previous = s.policy.reason
+    let previous_release = s.policy.release_worker
+    if s.worker.handle != 0 || s.policy.parked || s.policy.testing { feather.demand.sample(mut s.policy,now,s.config.powerPlayback.clone(),s.config.windowPlayback.clone(),status_slot(s,43)) }
+    if s.status != 0 {
+        let mute = if feather.demand.muted(s.policy,s.config.windowPlayback.clone()) { 1u64 } else { 0u64 }
+        if status_slot(s,111) != mute { feather.win.put(s.status,111,mute); s.revision += 1 }
+    }
+    if previous != s.policy.reason || previous_release != s.policy.release_worker {
+        s.revision += 1
+        feather.win.log("desktop-demand reason=${feather.demand.label(s.policy.reason)}")
+    }
+    let elapsed = now-s.policy.since
+    let blocked = feather.demand.held(s.policy.reason,elapsed)
+    if s.policy.parked {
+        if blocked || s.policy.user_pause || s.validation.handle != 0 { return }
+        s.policy.parked = false
+        s.transition = "demand-rebuild"
+        let error = start_worker(mut s,s.config.assignment.clone(),s.policy.checkpoint,"demand")
+        if !error.is_empty() { s.state = "error"; s.error = error; s.transition = "demand-rebuild-failed"; s.revision += 1 }
+        return
+    }
+    if s.policy.release_worker && s.worker_role == "committed" && s.validation.handle == 0 {
+        s.policy.checkpoint = 0
+        s.policy.parked = true
+        s.timeline_reset = true
+        s.reset_reason = if s.policy.reason >= 7 { "window-policy-restart" } else { "power-policy-restart" }
+        begin_retirement(mut s,"dormant")
+        retire_video(mut s)
+        return
+    }
+    let pause = blocked || s.policy.user_pause
+    if s.state == "playing" && pause {
+        let _ = feather.process.Api.reset(s.control[5])
+        let _ = feather.ipc.Api.signal(s.control[2])
+        s.state = "pausing"; s.control_started = now; s.revision += 1
+        return
+    }
+    if (s.state == "paused" || s.state == "pausing") && !pause {
+        let _ = feather.process.Api.reset(s.control[2])
+        let _ = feather.ipc.Api.signal(s.control[5])
+        s.state = "resuming"; s.control_started = now; s.revision += 1
+        return
+    }
+    if s.state != "paused" || !blocked || s.policy.user_pause || s.validation.handle != 0 { return }
+    let low = s.policy.pressure != 0 && feather.ipc.Api.wait(s.policy.pressure,0) == 0
+    if s.worker_backend == "blood-vp" && feather.demand.retire(s.policy.reason,elapsed,low) {
+        s.policy.checkpoint = s.frame.pts
+        s.policy.parked = true
+        feather.win.log("desktop-dormant pid=${s.worker.pid} checkpointHns=${s.policy.checkpoint}")
+        begin_retirement(mut s,"dormant")
+        retire_video(mut s)
+    } else if elapsed >= 3000 && !s.policy.pause_trimmed {
+        s.policy.pause_trimmed = true
+        let applied = feather.process.trim_startup_working_set(s.worker)
+        feather.win.log("worker-paused-working-set-trim pid=${s.worker.pid} applied=${applied}")
+    }
+}
+
+priv fn reject_validation(mut s: State, code: u32, timed_out: bool) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs } {
+    s.error = if timed_out { "source-validation-timeout; previous assignment retained" }
+              else if code == 88 { "vp9-decoder-unavailable; previous assignment retained" }
+              else { "source-validation-failed-${code}; previous assignment retained" }
+    s.transition = "validation-rejected"
+    s.revision += 1
+    feather.win.log(s.error)
+    if s.worker.handle == 0 && !s.policy.parked {
+        if !s.rollback.path.is_empty() { start_rollback(mut s) }
+        else { s.state = "error" }
+    }
+}
+
+priv fn publish_video_settings(status: u64, settings: Vec<feather.wallpaper.Property>) needs { std.Unsafe } {
+    feather.win.put(status,72,feather.wallpaper.video_settings(settings))
+    feather.win.put(status,107,feather.wallpaper.video_layout(settings))
+    feather.win.put(status,108,feather.wallpaper.video_rate(settings))
+    feather.win.put(status,109,feather.wallpaper.video_color(settings))
+    feather.win.put(status,61,feather.win.get(status,61)+1)
+}
+
+priv fn secondary_command(mut s: State, req: Request) -> str needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    if !feather.backend.is_native(s.worker_backend) || s.worker_role != "committed" || s.status == 0 ||
+        (s.state != "playing" && s.state != "paused") { return "native-output-not-active" }
+    if req.cmd == "pause" || req.cmd == "resume" {
+        if status_slot(s,74) != 2 { return "native-secondary-not-attached" }
+        feather.win.put(s.status,94,if req.cmd == "pause" { 1 } else { 0 })
+        let _ = feather.ipc.Api.signal(s.control[5])
+        s.revision += 1
+        return ""
+    }
+    if req.cmd != "apply" { return "unsupported-secondary-command" }
+    if s.worker_backend != "native-scene" { return "native-secondary-apply-requires-scene" }
+    if !s.native_output.pending.is_empty() { return "native-secondary-apply-pending" }
+    let path = if req.wallpaperId.is_empty() { req.path.clone() } else { req.wallpaperId.clone() }
+    if !s.config.paths.contains(path) { return "wallpaper-not-in-catalog" }
+    if path.len() > 3072 { return "native-secondary-path-limit" }
+    let project = feather.wallpaper.read(path)
+    if project.kind != "scene" || project.manifest != path { return "native-secondary-requires-base-scene-project" }
+    if !ensure_source(mut s,path) || !ensure_source(mut s,project.entry) { return "native-secondary-source-unavailable" }
+    let wait = feather.ipc.Api.wait(s.control[6],0)
+    if wait == 0x80 { let _ = feather.process.Api.release_mutex(s.control[6]); return "native-secondary-lock-abandoned" }
+    if wait != 0 { return "native-secondary-mailbox-busy" }
+    {
+        defer { let _ = feather.process.Api.release_mutex(s.control[6]) }
+        let target = std.ffi.MutPtr.from_raw<u8>(s.status+1024)
+        for i in 0..path.len() { target.add(i).write(path.byte(i)) }
+        s.native_output.pending = path.clone()
+        s.native_output.pending_entry = project.entry.clone()
+        s.native_output.error = ""
+        s.native_output.revision += 1
+        feather.win.put(s.status,91,path.len())
+        feather.win.put(s.status,90,s.native_output.revision)
+    }
+    let _ = feather.ipc.Api.signal(s.control[5])
+    s.revision += 1
+    ""
+}
+
+priv fn refresh_secondary(mut s: State) needs { std.Unsafe } {
+    if s.native_output.pending.is_empty() { return }
+    let requested = s.native_output.revision
+    if status_slot(s,92) == requested {
+        s.native_output.assignment = s.native_output.pending.clone()
+        s.native_output.entry = s.native_output.pending_entry.clone()
+    } else if status_slot(s,93) == requested {
+        s.native_output.error = "native-secondary-source-rejected"
+    } else { return }
+    s.native_output.pending = ""
+    s.native_output.pending_entry = ""
+    s.revision += 1
+}
+
+priv fn live_settings_backend(kind: str, backend: str) -> bool {
+    (kind == "scene" && feather.backend.is_scene(backend)) ||
+    (kind == "web" && backend == "web-local") ||
+    (kind == "video" && feather.backend.is_we_video(backend))
+}
+
+priv fn refresh_settings(mut s: State) needs { std.Unsafe, std.sys.Fs, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    if s.status == 0 || s.worker_role != "committed" { return }
+    let revision = s.settings_edits.revision
+    if revision != 0 {
+        let rejected = status_slot(s,64) == revision
+        if !rejected && status_slot(s,62) != revision { return }
+        if rejected {
+            s.settings_edits.error = if feather.backend.is_scene(s.worker_backend) { "scene-setting-rejected" } else { "wallpaper-setting-rejected" }
+        } else if s.settings_edits.submitted.is_empty() {
+            s.settings_edits.persisted = revision
+        } else {
+            let previous = s.config.webSettings.clone()
+            s.config.webSettings = feather.wallpaper.commit_settings(previous,s.settings_edits.submitted)
+            if save(s.config) { s.settings_edits.persisted = revision; s.settings_edits.error = "" }
+            else {
+                s.config.webSettings = previous
+                s.settings_edits.restore = true
+                s.settings_edits.error = if feather.backend.is_scene(s.worker_backend) { "scene-setting-save-failed" } else { "wallpaper-setting-save-failed" }
+            }
+        }
+        s.settings_edits.submitted = []
+        s.settings_edits.revision = 0
+        s.revision += 1
+    }
+    if s.state == "retiring" || s.quit_at != 0 { return }
+    if s.settings_edits.queued.is_empty() && !s.settings_edits.restore { return }
+    let path = s.config.assignment.clone()
+    let project = feather.wallpaper.read(path)
+    let source = if feather.backend.is_we_video(s.worker_backend) { project.entry.clone() } else { project.manifest.clone() }
+    if project.entry.is_empty() || source != s.active_manifest || !live_settings_backend(project.kind,s.worker_backend) {
+        s.settings_edits.queued = []
+        s.settings_edits.restore = false
+        s.settings_edits.error = "wallpaper-project-changed"
+        s.revision += 1
+        return
+    }
+    let next = if s.settings_edits.restore { s.config.webSettings.clone() } else { feather.wallpaper.commit_settings(s.config.webSettings,s.settings_edits.queued) }
+    let settings = feather.wallpaper.current(if project.kind == "video" {
+        feather.wallpaper.video_properties(project,s.worker_backend == "native-video")
+    } else { project },next,path)
+    let payload = if s.worker_backend == "web-local" { feather.wallpaper.web_payload(settings,project.preset) } else { feather.wallpaper.payload(settings) }
+    if payload.len() > feather.backend.settings_capacity(s.worker_backend) || next.len() >= 8192 {
+        s.settings_edits.queued = []
+        s.settings_edits.restore = false
+        s.settings_edits.error = "wallpaper-settings-limit"
+        s.revision += 1
+        return
+    }
+    if feather.backend.is_we_video(s.worker_backend) { publish_video_settings(s.status,settings) }
+    else if !feather.wallpaper.publish(s.status,s.control[6],payload) { return }
+    s.settings_edits.revision = status_slot(s,61)
+    if s.settings_edits.restore { s.settings_edits.restore = false }
+    else { s.settings_edits.submitted = s.settings_edits.queued.clone(); s.settings_edits.queued = [] }
+}
+
+pub fn refresh(mut s: State) needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs, feather.demand.Api, feather.occlusion.Api } {
+    refresh_settings(mut s)
+    refresh_secondary(mut s)
+    if s.status != 0 && s.worker_backend == "blood-vp" { s.frame = feather.frame_status.sample(s.status,s.control[6],s.frame) }
+    if s.state == "retiring" { advance_retirement(mut s); return }
+    if s.quit_at != 0 { return }
+    if !s.queued_apply.is_empty() {
+        let path = s.queued_apply.clone()
+        s.queued_apply = ""
+        let error = apply(mut s,path)
+        if !error.is_empty() {
+            s.error = error; s.transition = "apply-rejected"; s.revision += 1
+            if s.worker.handle == 0 && !s.policy.parked {
+                if !s.rollback.path.is_empty() { start_rollback(mut s) }
+                else { s.state = "error" }
+            }
+        }
+        return
+    }
+    if s.ui.handle == 0 && s.worker.handle == 0 && !s.policy.parked && s.thumbnails.child.handle == 0 && s.validation.handle == 0 && s.recovery_at == 0 && s.quit_at == 0 { let _ = feather.process.Api.kill_timer(s.hwnd,1) }
+    if s.ui.handle != 0 && feather.ipc.Api.wait(s.ui.handle,0) == 0 {
+        feather.thumbnails.cancel(mut s.thumbnails)
+        feather.win.log("ui-exit pid=${s.ui.pid}")
+        let _ = feather.win.Api.close(s.ui.handle); s.ui = feather.process.empty()
+        if s.ui_close != 0 { let _ = feather.win.Api.close(s.ui_close); s.ui_close = 0 }
+    }
+    if s.ui.handle != 0 && feather.win.Api.tick()-s.ui_started >= 1000 {
+        if feather.thumbnails.refresh(mut s.thumbnails,s.job,s.hwnd,true) { s.revision += 1 }
+    }
+    if s.validation.handle != 0 {
+        let exited = feather.ipc.Api.wait(s.validation.handle,0) == 0
+        let timed_out = feather.win.Api.tick()-s.validation_started >= 10000
+        if exited {
+            let code = feather.win.Word { value: 79 }
+            let _ = feather.process.Api.exit_code(s.validation.handle,mut code)
+            let path = s.requested_path.clone()
+            close_validation(mut s)
+            if !timed_out && code.value == 0 {
+                start_handoff(mut s,path)
+                return
+            } else {
+                reject_validation(mut s,code.value,timed_out)
+            }
+        } else if timed_out {
+            begin_retirement(mut s,"validation-timeout")
+            retire_validation(mut s)
+            return
+        }
+    }
+    if s.recovery_at != 0 && feather.win.Api.tick() >= s.recovery_at {
+        let now = feather.win.Api.tick()
+        if now < s.host_wait_until && feather.demand.Api.shell() == 0 {
+            s.recovery_at = now+250
+            return
+        }
+        s.recovery_at = 0; s.transition = "recovery-rebuild"
+        let path = s.config.assignment.clone()
+        let checkpoint = if s.recovery_checkpoint_valid { s.recovery_checkpoint } else { 0u64 }
+        let error = start_worker(mut s,path,checkpoint,"recovery")
+        if !error.is_empty() { s.applying_path = ""; s.resume_paused = false; s.state = "error"; s.error = "recovery-${error}"; s.transition = "recovery-failed" }
+    }
+    if s.worker.handle == 0 { reconcile_demand(mut s); return }
+    if feather.ipc.Api.wait(s.worker.handle,0) == 0 {
+        let code = feather.win.Word { value: 0 }
+        let _ = feather.process.Api.exit_code(s.worker.handle,mut code)
+        worker_failed(mut s,code.value)
+        return
+    }
+    if control_overdue(s.state,s.control_started,feather.win.Api.tick()) { worker_failed(mut s,84); return }
+    let heartbeat = feather.win.get(s.status,28)
+    // A pending user command owns its deadline even if the worker also stops publishing heartbeats.
+    if (s.state == "playing" || s.state == "paused") && heartbeat != 0 && feather.win.Api.tick() > heartbeat && feather.win.Api.tick()-heartbeat > 5000 { feather.win.log("worker-heartbeat-timeout; bounded same-backend rebuild; timeline reset"); worker_failed(mut s,82); return }
+    if s.state == "playing" && s.trim_due != 0 && feather.win.Api.tick() >= s.trim_due {
+        // Same one-time post-load residency hint used by Frame's Windows worker.
+        // It leaves committed allocations and decoder settings intact.
+        s.trim_due = 0
+        let applied = feather.process.trim_startup_working_set(s.worker)
+        feather.win.log("worker-startup-working-set-trim pid=${s.worker.pid} applied=${applied}")
+    }
+    if s.state == "loading" {
+        if feather.ipc.Api.wait(s.control[3],0) == 0 {
+            if feather.win.get(s.status,0) != 1 || feather.win.get(s.status,17) != feather.backend.marker(s.worker_backend) || (feather.backend.is_mpv(s.worker_backend) && feather.win.get(s.status,16) != 1) { worker_failed(mut s,81); return }
+            let role = s.worker_role.clone()
+            if role == "apply" && !save_assignment(mut s,s.applying_path.clone()) { worker_failed(mut s,86); return }
+            s.state = "playing"
+            s.settings_edits.persisted = status_slot(s,62)
+            s.stable_since = feather.win.Api.tick()
+            s.trim_due = s.stable_since + 4000
+            s.applying_path = ""; s.worker_role = "committed"
+            if role == "demand" || role == "rollback" {
+                if feather.win.get(s.status,32) == 2 {
+                    s.timeline_reset = true
+                    s.reset_reason = "checkpoint-not-restored"
+                }
+                s.transition = if role == "rollback" { "rolled-back" } else { "demand-resumed" }
+            } else if role == "recovery" {
+                if s.recovery_checkpoint_valid && (s.frame.first != s.recovery_checkpoint || feather.win.get(s.status,32) == 2) {
+                    s.timeline_reset = true
+                    s.reset_reason = "checkpoint-not-restored"
+                }
+                s.transition = "recovered"
+            } else if role == "apply" {
+                s.policy.user_pause = false
+                s.transition = "applied"
+            }
+            s.rollback = empty_rollback()
+            if s.resume_paused { s.policy.user_pause = true; s.resume_paused = false }
+            s.revision += 1
+            feather.win.log("workerReady backend=${s.worker_backend} level=${feather.backend.readiness(s.worker_backend)} pid=${s.worker.pid} generation=${s.worker_generation} role=${role}; assignment=${s.config.assignment}")
+        } else if feather.win.Api.tick()-s.worker_started > 10000 { worker_failed(mut s,78) }
+    } else if s.state == "pausing" && feather.ipc.Api.wait(s.control[4],0) == 0 && (s.worker_backend != "blood-vp" || (s.frame.flags & 6) == 6) { s.state = "paused"; s.control_started = 0; s.revision += 1; feather.win.log("paused keep-state") }
+    else if s.state == "resuming" && feather.ipc.Api.wait(s.control[4],0) != 0 && (s.worker_backend != "blood-vp" || (s.frame.flags & 2) == 0) { s.state = "playing"; s.control_started = 0; s.revision += 1; feather.win.log("resumed retained-state") }
+    reconcile_demand(mut s)
+}
+
+priv fn set_web_property(mut s: State, req: Request, project: feather.wallpaper.Project) -> str needs { std.Unsafe, std.sys.Fs, feather.win.Api, feather.process.Api, feather.source.Native } {
+    let edits = Vec.new<feather.wallpaper.Setting>()
+    let web_media = req.cmd == "setWebMediaPath"
+    if web_media && project.kind != "web" { return "expected-web-media-property" }
+    if req.cmd == "resetWallpaperProperties" {
+        for property in project.properties {
+            edits.push(feather.wallpaper.Setting { path: req.path.clone(), key: property.key.clone(), value: .Null })
+        }
+    } else if req.properties is .Some(change) {
+        if change is .Object { keys, values } {
+            if keys.len() == 0 || (project.kind != "scene" && keys.len() != 1) { return "expected-one-web-property" }
+            let external = req.cmd == "setSceneTextureFile"
+            let shortcut = req.cmd == "setSceneShortcut"
+            if shortcut && (project.kind != "scene" || keys.len() != 1) { return "expected-one-scene-shortcut" }
+            if external && (project.kind != "scene" || keys.len() != 1) { return "expected-scene-texture-property" }
+            let seen = Vec.new<str>()
+            for index in 0..keys.len() {
+                let key = keys.get(index)
+                if seen.contains(key) { return "duplicate-web-property" }
+                seen.push(key.clone())
+                let value = values.get(index)
+                let found = false
+                for property in project.properties {
+                    if property.key != key { continue }
+                    let saved = value.clone()
+                    if web_media {
+                        if !feather.wallpaper.is_web_media(property.kind) { return "expected-web-media-property" }
+                        let path = if value is .Str { value: selected } { feather.wallpaper.web_media_path(property,selected) } else { "" }
+                        if path.is_empty() { return "invalid-web-media-path" }
+                        let lease = feather.source.acquire_web_media(path,property.kind == "directory")
+                        defer feather.source.close(lease)
+                        if lease.handle == 0 { return "invalid-web-media-path" }
+                        let canonical = feather.wallpaper.web_media_path(property,lease.path)
+                        if canonical.is_empty() { return "invalid-web-media-path" }
+                        let tagged = std.json.object()
+                        tagged.push("webMedia",.Str { value: canonical })
+                        saved = tagged.finish()
+                    } else if shortcut {
+                        if property.kind != "usershortcut" { return "expected-scene-shortcut-property" }
+                        if feather.wallpaper.scene_shortcut(value) is .Some(local) { saved = local }
+                        else { return "invalid-scene-shortcut" }
+                    } else if external {
+                        if property.kind != "scenetexture" { return "expected-scene-texture-property" }
+                        let path = if value is .Str { value: selected } { feather.wallpaper.external_image_path(selected) } else { "" }
+                        if path.is_empty() { return "invalid-scene-texture-file" }
+                        let lease = feather.source.acquire(path)
+                        defer feather.source.close(lease)
+                        if lease.handle == 0 { return "invalid-scene-texture-file" }
+                        let tagged = std.json.object()
+                        tagged.push("externalImage",.Str { value: lease.path.clone() })
+                        saved = tagged.finish()
+                    } else if !feather.wallpaper.valid(property,value) ||
+                        (project.kind == "video" && key == "rate" && !feather.wallpaper.valid_video_rate(value)) {
+                        return "invalid-web-property-value"
+                    }
+                    edits.push(feather.wallpaper.Setting { path: req.path.clone(), key: key.clone(), value: saved })
+                    found = true
+                    break
+                }
+                if !found { return "unknown-web-property" }
+            }
+        }
+    }
+    if edits.is_empty() { return "unknown-web-property" }
+    if s.applying_path == req.path && s.state == "loading" { return "wallpaper-not-ready" }
+    let active = s.config.assignment == req.path && live_settings_backend(project.kind,s.worker_backend) && s.status != 0
+    if active && (s.worker_role != "committed" || s.state == "retiring") { return "wallpaper-not-ready" }
+    if active && s.worker_backend != "we-video" {
+        if s.worker_role != "committed" || s.state == "retiring" { return "wallpaper-not-ready" }
+        s.settings_edits.queued = feather.wallpaper.merge_settings(s.settings_edits.queued,edits)
+        s.settings_edits.error = ""
+    } else {
+        let previous = s.config.webSettings.clone()
+        let next = feather.wallpaper.commit_settings(previous,edits)
+        if next.len() >= 8192 { return "wallpaper-settings-limit" }
+        let settings = feather.wallpaper.current(project,next,req.path)
+        let payload = if project.kind == "web" { feather.wallpaper.web_payload(settings,project.preset) } else { feather.wallpaper.payload(settings) }
+        let capacity = if project.kind == "scene" { feather.backend.settings_capacity("scene-local") } else { feather.wallpaper.settings_capacity() }
+        if payload.len() > capacity { return "wallpaper-settings-limit" }
+        s.config.webSettings = next
+        if !save(s.config) { s.config.webSettings = previous; return "config-save-failed" }
+        if active { publish_video_settings(s.status,settings) }
+    }
+    s.revision += 1
+    ""
+}
+
+priv fn volumetrics_level(quality: str) -> u64 {
+    if quality == "disabled" { 1 }
+    else if quality == "low" { 2 }
+    else if quality == "medium" { 0 }
+    else if quality == "high" { 4 }
+    else if quality == "ultra" { 5 }
+    else { 6 }
+}
+
+priv fn scene_quality_mask(q: SceneQuality) -> u64 {
+    let shadow_level = if q.shadowQuality == "low" { 1u64 } else if q.shadowQuality == "high" { 2u64 } else if q.shadowQuality == "ultra" { 3u64 } else { 0u64 }
+    (if q.bloom { 0u64 } else { 1u64 }) +
+    (if q.shadows { 0u64 } else { 2u64 }) +
+    (if q.ssao { 0u64 } else { 4u64 }) +
+    (if q.reflection { 0u64 } else { 8u64 }) + shadow_level * 16u64 + volumetrics_level(q.volumetrics) * 128u64 +
+    (if q.shadows && shadow_level >= 2 && q.pcss { 64u64 } else { 0u64 })
+}
+
+test "Scene quality flags disable only the selected passes" {
+    assert scene_quality_mask(SceneQuality { bloom: true, shadows: true, ssao: true, reflection: true }) == 0
+    assert scene_quality_mask(SceneQuality { bloom: false, shadows: true, ssao: false, reflection: true }) == 5
+    assert scene_quality_mask(SceneQuality { bloom: true, shadows: true, ssao: true, reflection: true, shadowQuality: "high", pcss: true }) == 96
+    assert scene_quality_mask(SceneQuality { bloom: true, shadows: true, ssao: true, reflection: true, shadowQuality: "low", pcss: true }) == 16
+}
+
+priv fn publish_scene_fps(status: u64, fps: u32) needs { std.Unsafe } {
+    feather.win.put(status,106,fps.to_u64())
+}
+
+priv fn video_loop_mode(mode: str) -> u64 {
+    if mode == "syncclock" { 1 } else if mode == "synctopo" { 2 } else { 0 }
+}
+
+priv fn publish_video_audio_output(status: u64, enabled: bool) needs { std.Unsafe } {
+    feather.win.put(status,114,if enabled { 0u64 } else { 1u64 })
+}
+
+// Video uses 1024..3071 for the mutable list and 3072..4095 for the immutable owner ID.
+priv fn write_video_monitor_mutes(status: u64, payload: str) needs { std.Unsafe } {
+    let bytes = std.ffi.MutPtr.from_raw<u8>(status+1024)
+    for i in 0..payload.len() { bytes.add(i).write(payload.byte(i)) }
+    feather.win.put(status,115,payload.len())
+    feather.win.put(status,116,feather.win.get(status,116)+1)
+}
+
+priv fn video_audio_owner(status: u64) -> str needs { std.Unsafe } {
+    if status == 0 { return "" }
+    let len = feather.win.get(status,117)
+    if len == 0 || len > 1024 { return "" }
+    let input = std.ffi.Ptr.from_raw<u8>(status+3072)
+    let bytes = Vec.new<u8>()
+    for i in 0..len { bytes.push(input.read_at(i)) }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn updated_video_monitor_mutes(previous: Vec<str>, id: str, enabled: bool) -> Vec<str> {
+    let next = Vec.new<str>()
+    for entry in previous {
+        if entry != id { next.push(entry.clone()) }
+    }
+    if !enabled { next.push(id.clone()) }
+    next
+}
+
+priv fn set_video_monitor_audio(mut s: State, id: str, enabled: bool) -> str needs { std.Unsafe, std.sys.Fs, feather.ipc.Api, feather.process.Api, feather.win.Api } {
+    if s.worker_backend != "native-video" || video_audio_owner(s.status) != id { return "video-audio-monitor-unavailable" }
+    if enabled != s.config.mutedVideoMonitors.contains(id) { return "" }
+    let previous = s.config.mutedVideoMonitors.clone()
+    let next = updated_video_monitor_mutes(previous.clone(),id,enabled)
+    let payload = std.json.encode(next)
+    if payload.len() > 2048 { return "video-audio-monitor-limit" }
+    let wait = feather.ipc.Api.wait(s.control[6],0)
+    if wait == 0x80 { let _ = feather.process.Api.release_mutex(s.control[6]); return "video-audio-monitor-mailbox-abandoned" }
+    if wait != 0 { return "video-audio-monitor-mailbox-busy" }
+    {
+        defer { let _ = feather.process.Api.release_mutex(s.control[6]) }
+        s.config.mutedVideoMonitors = next
+        if !save(s.config) { s.config.mutedVideoMonitors = previous; return "config-save-failed" }
+        write_video_monitor_mutes(s.status,payload)
+    }
+    let _ = feather.ipc.Api.signal(s.control[5])
+    s.revision += 1
+    ""
+}
+
+test "Video monitor settings keep independent stable output identities" {
+    let old = try { std.json.decode<Config>("{\"version\":1,\"paths\":[]}")? }
+        catch { std.json.Bad { .. } => empty_config() }
+    assert old.mutedVideoMonitors.is_empty()
+    let muted = updated_video_monitor_mutes(old.mutedVideoMonitors,"monitor-a",false)
+    let both = updated_video_monitor_mutes(muted,"monitor-b",false)
+    let remaining = updated_video_monitor_mutes(both,"monitor-a",true)
+    assert remaining.len() == 1
+    assert remaining.contains("monitor-b")
+}
+
+test "Video audio output preserves legacy settings and accepts disabling audio" {
+    let old = try { std.json.decode<Config>("{\"version\":1,\"paths\":[]}")? }
+        catch { std.json.Bad { .. } => empty_config() }
+    assert old.videoAudioOutput
+    let updated = try { std.json.decode<Config>("{\"version\":1,\"paths\":[],\"videoAudioOutput\":false}")? }
+        catch { std.json.Bad { .. } => empty_config() }
+    assert !updated.videoAudioOutput
+    assert !(try decode("{\"v\":1,\"id\":\"audio\",\"cmd\":\"setVideoAudioOutput\",\"videoAudioOutput\":false}")).is_err()
+    assert (try decode("{\"v\":1,\"id\":\"audio\",\"cmd\":\"setVideoAudioOutput\",\"videoAudioOutput\":\"false\"}")).is_err()
+}
+
+priv fn parse_scene_fps(input: Option<std.json.Value>) -> u32 {
+    if input is .Some(value) {
+        if value is .Number { value: number } {
+            let fps = try { std.num.parse_u64(number.text)? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 }
+            if fps >= 1 && fps <= 240 { return fps.to_u32() }
+        }
+    }
+    0
+}
+
+pub fn dispatch(mut s: State, text: str, box: u64) -> str needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.ipc.Api, feather.process.Api, feather.thumbnails.Api, std.sys.Fs, feather.demand.Api, feather.occlusion.Api } {
+    let req = try { decode(text)? } catch { std.json.Bad { .. } => { return response(s,"",false,"error","invalid-envelope-or-unknown-field") } }
+    if req.v != 1 { return response(s,req.id,false,"error","unsupported-version") }
+    if req.id.is_empty() || req.id.len() > 128 { return response(s,req.id,false,"error","invalid-request-id") }
+    if req.sceneQuality.is_some() && req.cmd != "setSceneQuality" { return response(s,req.id,false,"error","scene-quality-field-requires-setSceneQuality") }
+    if req.sceneFps.is_some() && req.cmd != "setSceneFps" { return response(s,req.id,false,"error","scene-fps-field-requires-setSceneFps") }
+    if !req.videoAudioMonitorId.is_empty() && req.cmd != "setVideoMonitorAudio" { return response(s,req.id,false,"error","video-audio-monitor-id-requires-setVideoMonitorAudio") }
+    if req.videoLoopMode.is_some() && req.cmd != "setVideoLoopMode" { return response(s,req.id,false,"error","video-loop-mode-field-requires-setVideoLoopMode") }
+    if req.videoAudioOutput.is_some() && req.cmd != "setVideoMonitorAudio" && req.cmd != "setVideoAudioOutput" { return response(s,req.id,false,"error","video-audio-output-field-requires-setVideoAudioOutput") }
+    if req.videoReadMode.is_some() && req.cmd != "setVideoReadMode" { return response(s,req.id,false,"error","video-read-mode-field-requires-setVideoReadMode") }
+    if req.windowPlayback.is_some() && req.cmd != "setWindowPlayback" { return response(s,req.id,false,"error","window-playback-field-requires-setWindowPlayback") }
+    if req.powerPlayback.is_some() && req.cmd != "setPowerPlayback" { return response(s,req.id,false,"error","power-playback-field-requires-setPowerPlayback") }
+    if !req.backend.is_empty() && req.cmd != "setBackend" { return response(s,req.id,false,"error","backend-field-requires-setBackend") }
+    if (!req.pageToken.is_empty() || req.pageOffset != 0) && req.cmd != "webPropertiesPage" { return response(s,req.id,false,"error","unexpected-property-page") }
+    if (req.properties.is_some() && req.cmd != "setWebProperty" && req.cmd != "setSceneTextureFile" && req.cmd != "setSceneShortcut" && req.cmd != "setWebMediaPath") || req.settings.is_some() { return response(s,req.id,false,"error","unsupported-properties-or-settings") }
+    for seen in s.seen {
+        if seen.id == req.id { return if seen.request == text { seen.response.clone() } else { response(s,req.id,false,"error","duplicate-id-conflict") } }
+    }
+    let retry_stop = false
+    for pending in s.retirement.replies {
+        if pending.id == req.id {
+            if pending.request != text { return response(s,req.id,false,"error","duplicate-id-conflict") }
+            retry_stop = true
+        }
+    }
+    if retry_stop && box != 0 {
+        s.retirement.replies.push(StopReply { id: req.id.clone(), request: text.clone(), box })
+        return ""
+    }
+    if s.quit_at != 0 && req.cmd != "bootstrap" && req.cmd != "quit" { return response(s,req.id,false,"error","controller-quitting") }
+    if req.revision is .Some(rev) { if rev != s.revision { return response(s,req.id,false,"error","stale-revision") } }
+    if req.monitorId == "secondary" && feather.backend.native_build() {
+        let error = secondary_command(mut s,req)
+        let reply = response(s,req.id,error.is_empty(),if error.is_empty() { "accepted" } else { "error" },error)
+        remember(mut s,req.id,text,reply)
+        return reply
+    }
+    if req.monitorId != "primary" { return response(s,req.id,false,"error","unsupported-monitor") }
+    let error = ""
+    let event = "stateDelta"
+    let extra = ""
+    if req.cmd == "bootstrap" { event = "snapshot" }
+    else if req.cmd == "setBackend" {
+        if !feather.backend.supported(req.backend) || (feather.backend.native_build() && req.backend != "native-video") { error = "unsupported-backend" }
+        else if s.state == "retiring" || !s.queued_apply.is_empty() || s.worker.handle != 0 || s.validation.handle != 0 || s.recovery_at != 0 || !s.config.assignment.is_empty() { error = "stop-before-backend-change" }
+        else if !feather.backend.dependency_error(req.backend).is_empty() { error = feather.backend.dependency_error(req.backend) }
+        else {
+            let previous = s.config.backend.clone()
+            s.config.backend = req.backend.clone()
+            if !save(s.config) { s.config.backend = previous; error = "config-save-failed" }
+            else { s.state = "stopped"; s.error = ""; s.revision += 1; event = "backend-selected" }
+        }
+    }
+    else if req.cmd == "setSceneFps" {
+        let fps = parse_scene_fps(req.sceneFps)
+        if !feather.backend.native_build() { error = "scene-fps-unavailable" }
+        else if fps == 0 { error = "scene-fps-out-of-range" }
+        else if fps != s.config.sceneFps {
+            let previous = s.config.sceneFps
+            s.config.sceneFps = fps
+            if !save(s.config) { s.config.sceneFps = previous; error = "config-save-failed" }
+            else {
+                if s.status != 0 && s.worker_backend == "native-scene" { publish_scene_fps(s.status,fps) }
+                s.revision += 1
+            }
+        }
+    }
+    else if req.cmd == "setSceneQuality" {
+        if !feather.backend.native_build() { error = "scene-quality-unavailable" }
+        else if req.sceneQuality is .Some(options) {
+            if options.shadowQuality != "low" && options.shadowQuality != "medium" && options.shadowQuality != "high" && options.shadowQuality != "ultra" {
+                return response(s,req.id,false,"error","invalid-shadow-quality")
+            }
+            if volumetrics_level(options.volumetrics) == 6 {
+                return response(s,req.id,false,"error","invalid-volumetrics-quality")
+            }
+            let previous = s.config.sceneQuality.clone()
+            let mask = scene_quality_mask(options)
+            if mask != scene_quality_mask(previous) || options.pcss != previous.pcss {
+                s.config.sceneQuality = options
+                if !save(s.config) { s.config.sceneQuality = previous; error = "config-save-failed" }
+                else {
+                    if s.status != 0 && s.worker_backend == "native-scene" { feather.win.put(s.status,113,mask) }
+                    s.revision += 1
+                }
+            }
+        } else { error = "invalid-scene-quality" }
+    }
+    else if req.cmd == "setVideoMonitorAudio" {
+        if req.videoAudioMonitorId.is_empty() { error = "invalid-video-audio-monitor" }
+        else if req.videoAudioOutput is .Some(enabled) { error = set_video_monitor_audio(mut s,req.videoAudioMonitorId,enabled) }
+        else { error = "invalid-video-audio-output" }
+    }
+    else if req.cmd == "setVideoAudioOutput" {
+        if !feather.backend.native_build() { error = "video-audio-output-unavailable" }
+        else if req.videoAudioOutput is .Some(enabled) {
+            let previous = s.config.videoAudioOutput
+            if enabled != previous {
+                s.config.videoAudioOutput = enabled
+                if !save(s.config) { s.config.videoAudioOutput = previous; error = "config-save-failed" }
+                else {
+                    if s.status != 0 && s.worker_backend == "native-video" { publish_video_audio_output(s.status,enabled) }
+                    s.revision += 1
+                }
+            }
+        } else { error = "invalid-video-audio-output" }
+    }
+    else if req.cmd == "setVideoLoopMode" {
+        let mode = if req.videoLoopMode is .Some(value) { value } else { "" }
+        let loop_mode = video_loop_mode(mode)
+        if !feather.backend.native_build() { error = "video-loop-mode-unavailable" }
+        else if loop_mode == 0 && mode != "default" { error = "invalid-video-loop-mode" }
+        else if mode != s.config.videoLoopMode {
+            let previous = s.config.videoLoopMode.clone()
+            s.config.videoLoopMode = mode
+            if !save(s.config) { s.config.videoLoopMode = previous; error = "config-save-failed" }
+            else {
+                if s.status != 0 && s.worker_backend == "native-video" {
+                    feather.win.put(s.status,119,loop_mode)
+                    let _ = feather.ipc.Api.signal(s.control[5])
+                }
+                s.revision += 1
+            }
+        }
+    }
+    else if req.cmd == "setVideoReadMode" {
+        let mode = if req.videoReadMode is .Some(value) { value } else { "" }
+        if !feather.backend.native_build() { error = "video-read-mode-unavailable" }
+        else if !valid_video_read_mode(mode) { error = "invalid-video-read-mode" }
+        else if s.validation.handle != 0 || s.state == "loading" || s.state == "retiring" {
+            error = "wallpaper-not-ready"
+        } else if mode != s.config.videoReadMode {
+            let previous = s.config.videoReadMode.clone()
+            s.config.videoReadMode = mode
+            if !save(s.config) { s.config.videoReadMode = previous; error = "config-save-failed" }
+            else { s.revision += 1 }
+        }
+    }
+    else if req.cmd == "setWindowPlayback" {
+        if req.windowPlayback is .Some(rules) {
+            if !feather.demand.valid_window_playback(rules.clone()) { error = "invalid-window-playback" }
+            else {
+                let previous = s.config.windowPlayback.clone()
+                s.config.windowPlayback = rules
+                if !save(s.config) { s.config.windowPlayback = previous; error = "config-save-failed" }
+                else { s.policy.sampled = 0; s.revision += 1; reconcile_demand(mut s) }
+            }
+        } else { error = "invalid-window-playback" }
+    }
+    else if req.cmd == "setPowerPlayback" {
+        if req.powerPlayback is .Some(rules) {
+            if !feather.demand.valid_power_playback(rules.clone()) { error = "invalid-power-playback" }
+            else {
+                let previous = s.config.powerPlayback.clone()
+                s.config.powerPlayback = rules
+                if !save(s.config) { s.config.powerPlayback = previous; error = "config-save-failed" }
+                else { s.policy.sampled = 0; s.revision += 1; reconcile_demand(mut s) }
+            }
+        } else { error = "invalid-power-playback" }
+    }
+    else if req.cmd == "openUi" { open_ui(mut s); event = "accepted" }
+    else if req.cmd == "closeUi" { feather.thumbnails.cancel(mut s.thumbnails); if s.ui_close != 0 { let _ = feather.ipc.Api.signal(s.ui_close) }; event = "accepted" }
+    else if req.cmd == "discoverWeb" {
+        extra = ",\"webSources\":${std.json.encode(feather.wallpaper.discover())}"
+    }
+    else if req.cmd == "openWeb" {
+        let candidate = feather.wallpaper.source(req.path)
+        if candidate.is_empty() || feather.wallpaper.read(candidate).entry.is_empty() { error = "web-project-unavailable-or-invalid" }
+        else {
+            let path = candidate.clone()
+            for item in s.config.paths {
+                if std.text.ascii_lower_str(item) == std.text.ascii_lower_str(candidate) { path = item.clone(); break }
+            }
+            if !s.config.paths.contains(path) {
+                if !catalog_has_room(s.config.paths,path) { error = "wallpaper-catalog-limit" }
+                else {
+                    let previous = s.config.paths.clone()
+                    s.config.paths.push(path.clone())
+                    if save(s.config) { s.revision += 1 } else { s.config.paths = previous; error = "config-save-failed" }
+                }
+            }
+            extra = ",\"webPath\":${std.json.encode(path)}"
+        }
+    }
+    else if req.cmd == "webProperties" || req.cmd == "webPropertiesPage" || req.cmd == "wallpaperProjectInfo" || req.cmd == "setWebProperty" || req.cmd == "setSceneTextureFile" || req.cmd == "setSceneShortcut" || req.cmd == "setWebMediaPath" || req.cmd == "resetWallpaperProperties" {
+        if !s.config.paths.contains(req.path) || !feather.wallpaper.is_web(req.path) { error = "web-source-not-in-catalog" }
+        else if req.cmd == "webPropertiesPage" && !req.pageToken.is_empty() {
+            if req.pageToken != s.property_snapshot.token || req.path != s.property_snapshot.path {
+                error = "wallpaper-settings-page-expired"
+            } else {
+                extra = property_page(s.property_snapshot,req.pageOffset)
+                if extra.is_empty() { error = "invalid-property-page-offset" }
+            }
+        }
+        else if req.cmd == "webPropertiesPage" && req.pageOffset != 0 { error = "invalid-property-page-offset" }
+        else {
+            let source = feather.wallpaper.read(req.path)
+            let project = if source.kind == "video" && req.cmd != "wallpaperProjectInfo" {
+                feather.wallpaper.video_properties(source,feather.backend.native_build())
+            } else { source }
+            if project.entry.is_empty() { error = "web-project-unavailable-or-invalid" }
+            else if req.cmd == "webProperties" || req.cmd == "webPropertiesPage" || req.cmd == "wallpaperProjectInfo" {
+                extra = ",\"webTitle\":${std.json.encode(project.title)},\"wallpaperKind\":${std.json.encode(project.kind)},\"webSkipped\":${project.skipped}"
+                if project.kind == "application" { extra = "${extra},\"applicationExecutable\":${std.json.encode(project.entry)}" }
+                if req.cmd != "wallpaperProjectInfo" {
+                    let properties = feather.wallpaper.current(project,s.config.webSettings,req.path)
+                    let fields = ",\"webProperties\":${std.json.encode(properties)},\"webLayout\":${std.json.encode(project.layout)}"
+                    if req.cmd == "webPropertiesPage" {
+                        s.property_snapshot = PropertySnapshot { token: req.id.clone(), path: req.path.clone(), json: "{${extra[1..extra.len()]}${fields}}" }
+                        extra = property_page(s.property_snapshot,0)
+                    } else { extra = "${extra}${fields}" }
+                }
+            } else {
+                error = set_web_property(mut s,req,project)
+                if error.is_empty() && req.cmd == "setSceneTextureFile" {
+                    if req.properties is .Some(change) { extra = ",\"sceneTextureSelection\":${std.json.encode(change)}" }
+                } else if error.is_empty() && req.cmd == "setWebMediaPath" {
+                    if req.properties is .Some(change) { extra = ",\"webMediaSelection\":${std.json.encode(change)}" }
+                }
+            }
+        }
+    }
+    else if req.cmd == "openFile" {
+        if !valid_path(req.path) { error = "unsupported-path-or-extension" }
+        else if !s.config.paths.contains(req.path) && !catalog_has_room(s.config.paths,req.path) { error = "wallpaper-catalog-limit" }
+        else {
+            try {
+                if !std.sys.Fs.exists(req.path)? { error = "file-not-found" }
+                else if !s.config.paths.contains(req.path) {
+                    let previous = s.config.paths.clone()
+                    s.config.paths.push(req.path.clone())
+                    if save(s.config) { s.revision += 1 }
+                    else { s.config.paths = previous; error = "config-save-failed" }
+                }
+            } catch { std.sys.IoError { .. } => { error = "file-unavailable" } }
+        }
+    }
+    else if req.cmd == "requestThumbnail" {
+        if s.ui.handle == 0 { error = "UI-session-required" }
+        else if !s.config.paths.contains(req.path) || feather.wallpaper.is_web(req.path) { error = "wallpaper-not-in-media-catalog" }
+        else {
+            error = feather.thumbnails.request(mut s.thumbnails,req.path)
+            if error.is_empty() {
+                let _ = feather.process.Api.timer(s.hwnd,1,200,0)
+                if feather.win.Api.tick()-s.ui_started >= 1000 { let _ = feather.thumbnails.refresh(mut s.thumbnails,s.job,s.hwnd,true) }
+                s.revision += 1
+                event = "accepted"
+            }
+        }
+    }
+    else if req.cmd == "apply" || req.cmd == "applyApplication" {
+        let path = if req.wallpaperId.is_empty() { req.path.clone() } else { req.wallpaperId.clone() }
+        if !s.config.paths.contains(path) { error = "wallpaper-not-in-catalog" }
+        else {
+            if req.cmd == "applyApplication" { error = approve_application(mut s,path) }
+            if error.is_empty() {
+                if s.state == "retiring" { s.queued_apply = path.clone(); s.revision += 1 }
+                else { error = apply(mut s,path) }
+                event = "accepted"
+            }
+        }
+    }
+    else if req.cmd == "simulateEnvironment" && s.policy.testing {
+        if req.path != "visible" && req.path != "covered" && req.path != "locked" && req.path != "display-off" &&
+            req.path != "suspended" && req.path != "on-battery" && req.path != "display-off-on-battery" &&
+            req.path != "app-focused" && req.path != "app-maximized" && req.path != "app-fullscreen" &&
+            req.path != "app-focused-other" && req.path != "app-maximized-other" && req.path != "app-fullscreen-other" { error = "unsupported-test-environment" }
+        else {
+            s.policy.override_reason = if req.path == "covered" { 1u32 } else if req.path == "locked" { 2u32 }
+                else if req.path == "display-off" { 3u32 } else if req.path == "suspended" { 4u32 }
+                else if req.path == "on-battery" { 5u32 } else if req.path == "display-off-on-battery" { 6u32 }
+                else if req.path == "app-focused" { 7u32 } else if req.path == "app-maximized" { 8u32 }
+                else if req.path == "app-fullscreen" { 9u32 } else if req.path == "app-focused-other" { 17u32 }
+                else if req.path == "app-maximized-other" { 18u32 } else if req.path == "app-fullscreen-other" { 19u32 } else { 0u32 }
+            s.policy.sampled = 0
+            reconcile_demand(mut s)
+            event = "accepted"
+        }
+    }
+    else if req.cmd == "pause" {
+        if s.state != "playing" && s.state != "paused" && s.state != "pausing" && s.state != "resuming" && !s.policy.parked && s.state != "recovering" && s.worker_role != "recovery" { error = "no-playing-worker" }
+        else {
+            s.policy.user_pause = true; s.revision += 1
+            if s.state == "recovering" || s.worker_role == "recovery" { s.resume_paused = true }
+            reconcile_demand(mut s)
+            event = "accepted"
+        }
+    }
+    else if req.cmd == "resume" {
+        if s.state != "playing" && s.state != "paused" && s.state != "pausing" && s.state != "resuming" && !s.policy.parked && s.state != "recovering" && s.worker_role != "recovery" { error = "no-paused-worker" }
+        else {
+            s.policy.user_pause = false; s.revision += 1
+            if s.state == "recovering" || s.worker_role == "recovery" { s.resume_paused = false }
+            reconcile_demand(mut s)
+            event = "accepted"
+        }
+    }
+    else if req.cmd == "stop" {
+        s.queued_apply = ""
+        begin_stop(mut s,true)
+        if box != 0 {
+            s.retirement.replies.push(StopReply { id: req.id.clone(), request: text.clone(), box })
+            advance_retirement(mut s)
+            return ""
+        }
+        advance_retirement(mut s)
+        event = "accepted"
+    }
+    else if req.cmd == "quit" {
+        if s.quit_at == 0 {
+            s.queued_apply = ""
+            s.quit_at = feather.win.Api.tick()+400
+            if s.ui_close != 0 { let _ = feather.ipc.Api.signal(s.ui_close) }
+            begin_stop(mut s,false)
+            advance_retirement(mut s)
+        }
+        event = "accepted"
+    }
+    else { error = "unsupported-command" }
+    let reply = response(s,req.id,error.is_empty(),if error.is_empty() { event } else { "error" },error)
+    if !extra.is_empty() && error.is_empty() {
+        let head = reply[0..reply.len()-1]
+        reply = "${head}${extra}}"
+        if req.cmd == "webProperties" && reply.len() > feather.ipc.packet_capacity().to_u64() {
+            reply = response(s,req.id,false,"error","wallpaper-settings-response-too-large")
+        }
+    }
+    remember(mut s,req.id,text,reply)
+    reply
+}
+
+pub fn run(background: bool, hidden_ui: bool, adaptive: bool, testing: bool, fit_output: bool) -> u32 needs { std.Unsafe, feather.source.Native, feather.win.Api, feather.process.Api, feather.ipc.Api, feather.tray.Api, feather.thumbnails.Api, std.sys.Fs, feather.demand.Api, feather.occlusion.Api } {
+    let sddl = feather.win.wide("D:P(A;;GA;;;OW)")
+    let sd = feather.win.Out { value: 0 }
+    let _ = feather.ipc.Api.security(sddl,1,mut sd,0)
+    let _ = feather.win.Api.free(sddl)
+    defer { let _ = feather.win.Api.free(sd.value) }
+    let mutex_name = feather.win.wide(feather.ipc.endpoint().replace("\\\\.\\pipe\\","Local\\"))
+    defer { let _ = feather.win.Api.free(mutex_name) }
+    let mutex = feather.process.Api.mutex(feather.ipc.Security { size: 24, descriptor: sd.value, inherit: 0 },0,mutex_name)
+    let already = feather.win.Api.error() == 183
+    if mutex == 0 { return 51 }
+    defer { let _ = feather.win.Api.close(mutex) }
+    if already { let cmd = if background { "bootstrap" } else { "openUi" }; let _ = feather.ipc.request("{\"v\":1,\"id\":\"second-${feather.win.Api.tick()}\",\"cmd\":\"${cmd}\"}"); return 0 }
+    let hwnd = feather.win.create_window(false)
+    if hwnd == 0 { return 52 }
+    let job = feather.process.make_job()
+    if job == 0 { let _ = feather.win.Api.destroy(hwnd); return 53 }
+    defer { let _ = feather.win.Api.close(job) }
+    let _ = feather.tray.install(hwnd)
+    defer feather.tray.remove(hwnd)
+    let config = empty_config()
+    try {
+        let path = std.path.join(feather.win.exe_dir(),"data/assignment.json")
+        if std.sys.Fs.exists(path)? {
+            let raw = std.sys.Fs.read_text(path)?
+            try {
+                config = std.json.decode<Config>(raw)?
+                if config.sceneFps < 1 || config.sceneFps > 240 { config.sceneFps = 30 }
+                if !valid_video_read_mode(config.videoReadMode) { config.videoReadMode = "fromdisk" }
+                if !feather.demand.valid_window_playback(config.windowPlayback.clone()) { config.windowPlayback = feather.demand.default_window_playback() }
+                if !feather.demand.valid_power_playback(config.powerPlayback.clone()) { config.powerPlayback = feather.demand.default_power_playback() }
+            } catch { std.json.Bad { .. } => { feather.win.log("config-invalid; starting empty") } }
+        }
+    } catch { std.sys.IoError { .. } => {}, std.Malformed { .. } => {} }
+    let power = if adaptive && !testing { feather.demand.listen(hwnd) } else { 0u64 }
+    defer { if power != 0 { let _ = feather.demand.Api.unpower(power) } }
+    let acdc = if adaptive && !testing { feather.demand.listen_power_source(hwnd) } else { 0u64 }
+    defer { if acdc != 0 { let _ = feather.demand.Api.unpower(acdc) } }
+    let session = adaptive && !testing && feather.demand.Api.session(hwnd,0) != 0
+    defer { if session { let _ = feather.demand.Api.unsession(hwnd) } }
+    let pressure = if adaptive && !testing { feather.demand.Api.memory(0) } else { 0u64 }
+    defer { if pressure != 0 { let _ = feather.win.Api.close(pressure) } }
+    let hooks = if adaptive && !testing { feather.demand.watch_windows() } else { [0u64;4] }
+    defer { for i in 0..4u64 { if hooks[i] != 0 { let _ = feather.demand.Api.unhook(hooks[i]) } } }
+    let s = State { native_output: NativeOutput {}, approved_applications: [], settings_edits: settings_edits(), active_manifest: "", validation_manifest: "", frame: feather.frame_status.empty(), host_reason: 0, host_wait_until: 0, gpu_fault: GpuFault { generation: 0, phase: 0, hr: 0, removed: 0, luid_high: 0, luid_low: 0 }, recovery_checkpoint: 0, recovery_checkpoint_valid: false, rollback: empty_rollback(), worker_role: "", worker_backend: "", worker_generation: 0, reset_reason: "", retirement: Retirement { mode: "", previous: "", path: "", failure: 0, worker_due: 0, validation_due: 0, forced: false, persist: false, replies: [] }, queued_apply: "", policy: feather.demand.init(adaptive,testing), fit_output, trim_due: 0, control_started: 0, leases: [], guard_failure: 0, control_base: "", config, revision: 1, state: "stopped", error: "", job, hwnd, worker: feather.process.empty(), ui: feather.process.empty(), control: [0;7], status: 0, worker_started: 0, ui_close: 0, ui_focus: 0, ui_started: 0, thumbnails: feather.thumbnails.load(), validation: feather.process.empty(), validation_settings: 0, validation_started: 0, requested_path: "", applying_path: "", transition: "idle", recovery_attempts: 0, recovery_window: 0, stable_since: 0, recovery_at: 0, resume_paused: false, timeline_reset: false, quit_at: 0, hidden_ui, seen: [] }
+    s.policy.pressure = pressure
+    s.policy.window_events = hooks[0] != 0 && hooks[1] != 0 && hooks[2] != 0 && hooks[3] != 0
+    let server = feather.win.Api.alloc(0x40,32)
+    if server == 0 { return 54 }
+    let stop = feather.ipc.Api.event(0,1,0,0)
+    feather.win.put(server,0,hwnd); feather.win.put(server,1,stop)
+    if stop == 0 { let _ = feather.win.Api.free(server); return 55 }
+    let threads = [0u64;8]
+    for i in 0..feather.ipc.server_instances().to_u64() {
+        threads[i] = feather.ipc.Api.thread(0,0,feather.ipc.Api.server_ptr(),server,0,0)
+        if threads[i] == 0 { feather.win.log("IPC-server-start-failed"); feather.win.Api.exit(55) }
+    }
+    if adaptive && !testing { s.policy.on_battery = feather.demand.battery_now(false) }
+    let ipc_shutdown = 0u64
+    feather.win.log("controller-start background=${background} hiddenUi=${hidden_ui}")
+    if feather.backend.native_build() { s.config.backend = "native-video" }
+    if !feather.backend.supported(s.config.backend) { s.error = "unsupported-configured-backend"; s.state = "error" }
+    if feather.backend.supported(s.config.backend) && s.config.resumeOnStartup && !s.config.assignment.is_empty() { let path = s.config.assignment.clone(); let error = apply(mut s,path); if !error.is_empty() { s.state = "error"; s.error = error; s.transition = "startup-rejected"; s.revision += 1 } }
+    if !background { open_ui(mut s) }
+    let msg = feather.win.msg()
+    while feather.win.Api.get(mut msg,0,0,0) > 0 {
+        if msg.message == 0x8010 {
+            let box = msg.wparam
+            refresh(mut s)
+            // Publish worker and validation failures only after retiring their unused leases.
+            prune_sources(mut s)
+            let reply = dispatch(mut s,feather.win.blob_text(feather.win.get(box,0)),box)
+            if !reply.is_empty() { answer(box,reply) }
+        } else if msg.message == feather.demand.CHANGE_MESSAGE {
+            if s.quit_at == 0 && s.policy.enabled && !s.policy.testing && !s.policy.burst_pending && (s.worker.handle != 0 || s.policy.parked) {
+                s.policy.burst_pending = feather.process.Api.timer(hwnd,feather.demand.BURST_TIMER,100,0) != 0
+                if !s.policy.burst_pending { s.policy.sampled = 0 }
+            }
+        } else if msg.message == 0x113 && msg.wparam == feather.demand.BURST_TIMER {
+            let _ = feather.process.Api.kill_timer(hwnd,feather.demand.BURST_TIMER)
+            s.policy.burst_pending = false
+            s.policy.sampled = 0
+            reconcile_demand(mut s)
+        } else if msg.message == 0x113 {
+            refresh(mut s)
+            let now = feather.win.Api.tick()
+            if s.quit_at != 0 && s.state != "retiring" && now >= s.quit_at {
+                if ipc_shutdown == 0 { let _ = feather.ipc.Api.signal(stop); ipc_shutdown = now+5000 }
+                if feather.ipc.Api.wait_many(feather.ipc.server_instances(),threads,1,0) == 0 { let _ = feather.win.Api.destroy(hwnd) }
+                else if now >= ipc_shutdown { feather.win.log("IPC-server-retirement-unproved; fail-stop"); feather.win.Api.exit(75) }
+            }
+        } else if msg.message == 0x8024 || msg.message == 0x8025 {
+            if msg.message == 0x8024 {
+                if msg.wparam == 7 { s.policy.locked = true }
+                if msg.wparam == 8 { s.policy.locked = false }
+            } else {
+                if msg.wparam == 4 { s.policy.suspended = true }
+                if msg.wparam == 7 || msg.wparam == 18 { s.policy.suspended = false }
+                if msg.wparam == 0x8013 { s.policy.display_off = msg.lparam == 0 }
+                if msg.wparam == feather.demand.POWER_SOURCE_EVENT && msg.lparam >= 0 && msg.lparam <= 2 {
+                    s.policy.on_battery = msg.lparam == 1
+                }
+                if msg.wparam == 7 || msg.wparam == 10 || msg.wparam == 18 {
+                    s.policy.on_battery = feather.demand.battery_now(s.policy.on_battery)
+                }
+            }
+            s.policy.sampled = 0
+            reconcile_demand(mut s)
+        } else if msg.message == 0x8021 {
+            let event = (msg.lparam & 0xffff).to_u32()
+            if s.quit_at == 0 && event == 0x203 { open_ui(mut s) }
+            else if s.quit_at == 0 && event == 0x205 {
+                let action = feather.tray.popup(hwnd,s.policy.user_pause)
+                if action == 1 { open_ui(mut s) }
+                else if action > 1 {
+                    let cmd = if action == 2 { if s.policy.user_pause { "resume" } else { "pause" } } else if action == 3 { "stop" } else { "quit" }
+                    let _ = dispatch(mut s,"{\"v\":1,\"id\":\"tray-${feather.win.Api.tick()}\",\"cmd\":\"${cmd}\"}",0)
+                }
+            }
+        } else if msg.message == 0x8001 { let _ = dispatch(mut s,"{\"v\":1,\"id\":\"close-controller\",\"cmd\":\"quit\"}",0) }
+        else { let _ = feather.win.Api.translate(msg); let _ = feather.win.Api.dispatch(msg) }
+        prune_sources(mut s)
+    }
+    feather.thumbnails.cancel(mut s.thumbnails)
+    if s.worker.handle != 0 || s.validation.handle != 0 {
+        feather.win.log("controller-window-closed-before-retirement; fail-stop owned controller job")
+        feather.win.Api.exit(75)
+    }
+    close_sources(mut s)
+    let _ = feather.ipc.Api.signal(stop)
+    if feather.ipc.Api.wait_many(feather.ipc.server_instances(),threads,1,5000) != 0 { feather.win.log("IPC-server-retirement-unproved; fail-stop"); feather.win.Api.exit(75) }
+    for thread in threads { let _ = feather.win.Api.close(thread) }
+    let _ = feather.win.Api.close(stop); let _ = feather.win.Api.free(server)
+    if s.ui_close != 0 { let _ = feather.ipc.Api.signal(s.ui_close); let _ = feather.ipc.Api.wait(s.ui.handle,4000); let _ = feather.win.Api.close(s.ui_close) }
+    if s.ui.handle != 0 { let _ = feather.win.Api.close(s.ui.handle) }
+    feather.win.log("controller-quit; job closed after owned processes")
+    0
+}
+
+test "Envelope validation rejects ambiguous, unknown and incomplete commands" {
+    assert (try decode("{\"v\":1,\"id\":\"a\",\"cmd\":\"pause\",\"cmd\":\"quit\"}")).is_err()
+    assert (try decode("{\"v\":1,\"id\":\"a\",\"cmd\":\"pause\",\"bogus\":1}")).is_err()
+    assert (try decode("{\"v\":1,\"id\":\"a\",\"cmd\":")).is_err()
+    assert valid_path("C:\\video\\đẹp.mp4")
+    assert !valid_path("video.mp4")
+    assert !valid_path("C:\\video\\test.avi")
+    // Scan extension bytes without slicing a Unicode codepoint.
+    assert !valid_path("C:\\测试")
+    assert !valid_path("C:\\a名名")
+    assert !valid_path("C:\\😀é")
+    assert valid_path("C:\\测试.MP4")
+    assert valid_path("C:\\video\\đẹp.mKv")
+    assert valid_path("C:\\video\\画面.MKV")
+    assert valid_path("C:\\video\\màu.WeBM")
+    assert valid_path("C:\\ảnh\\cỏ.PNG")
+    assert valid_path("C:\\ảnh\\cỏ.JpEg")
+    assert !valid_path("C:\\ảnh\\cỏ.gif")
+    assert !valid_path("C:\\video\\đẹp.mkv.exe")
+}
+
+
+test "Recovery eligibility is finite and excludes arbitrary crashes and bad media" {
+    assert recoverable(70,0)
+    assert recoverable(76,1)
+    assert recoverable(77,1)
+    assert !recoverable(77,2)
+    assert !recoverable(70,2)
+    assert !recoverable(24,0)
+    assert !recoverable(1,0)
+    assert !recoverable(0xffffffff,0)
+}
+
+
+test "Heartbeat stalls use a finite recovery budget distinct from policy violations" {
+    assert recoverable(82,0)
+    assert recoverable(82,1)
+    assert !recoverable(82,2)
+    assert !recoverable(79,0)
+    assert !recoverable(81,0)
+}
+
+
+pub fn control_overdue(state: str, began: u64, now: u64) -> bool {
+    (state == "pausing" || state == "resuming") && began != 0 && now >= began && now-began >= 5000
+}
+test "Pause and resume have a bounded control deadline, distinct from heartbeat recovery" {
+    assert !control_overdue("pausing",1000,5999)
+    assert control_overdue("pausing",1000,6000)
+    assert control_overdue("resuming",1000,6000)
+    assert !control_overdue("paused",1000,9000)
+    assert !control_overdue("playing",1000,9000)
+    assert !control_overdue("pausing",0,9000)
+    assert !control_overdue("resuming",1000,999)
+    assert !recoverable(84,0)
+    assert !recoverable(85,0)
+}

@@ -1,0 +1,280 @@
+namespace bloodvp.desktop
+
+pub extern service Api {
+    fn open_mutex(access: u32, inherit: i32, name: u64) -> u64 = "OpenMutexW"
+    fn release_mutex(handle: u64) -> i32 = "ReleaseMutex"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn open_event(access: u32, inherit: i32, name: u64) -> u64 = "OpenEventW"
+    fn signal(event: u64) -> i32 = "SetEvent"
+    fn reset(event: u64) -> i32 = "ResetEvent"
+    fn open_mapping(access: u32, inherit: i32, name: u64) -> u64 = "OpenFileMappingW"
+    fn map(mapping: u64, access: u32, high: u32, low: u32, size: u64) -> u64 = "MapViewOfFile"
+    fn unmap(view: u64) -> i32 = "UnmapViewOfFile"
+    fn find(cls: u64, name: u64) -> u64 = "FindWindowW"
+    fn child(parent: u64, after: u64, cls: u64, name: u64) -> u64 = "FindWindowExW"
+    fn send_timeout(hwnd: u64, msg: u32, wp: u64, lp: i64, flags: u32, timeout: u32, mut result: bloodvp.com.Out) -> u64 = "SendMessageTimeoutW"
+    fn parent(hwnd: u64, parent: u64) -> u64 = "SetParent"
+    fn get_parent(hwnd: u64) -> u64 = "GetParent"
+    fn position(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn metric(index: i32) -> i32 = "GetSystemMetrics"
+    fn monitor_from_point(point: u64, flags: u32) -> u64 = "MonitorFromPoint"
+    fn monitor_info(monitor: u64, mut info: bloodvp.monitor.MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn display_mode(@ptr device: [u16], mode: u32, mut info: bloodvp.monitor.DisplayMode) -> i32 = "EnumDisplaySettingsW"
+    fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn dpi_awareness(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn window(hwnd: u64, where: u32) -> u64 = "GetWindow"
+    fn owner(hwnd: u64, mut pid: bloodvp.com.Word) -> u32 = "GetWindowThreadProcessId"
+    @indirect fn output_desc(f: u64, obj: u64, mut desc: bloodvp.monitor.OutputDesc) -> i32
+}
+
+priv fn get(p: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read_at(i) }
+priv fn put(p: u64, i: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(p).add(i).write(value) }
+
+priv fn name(base: u64, suffix: str) -> u64 needs { std.Unsafe, bloodvp.win.Api } {
+    let n = 0u64
+    if base != 0 {
+        let src = std.ffi.Ptr.from_raw<u16>(base)
+        while n < 1024 && src.read_at(n) != 0 { n += 1 }
+    }
+    let p = bloodvp.win.Api.alloc(0x40,(n+suffix.len()+1)*2)
+    if p == 0 { return 0 }
+    let dst = std.ffi.MutPtr.from_raw<u16>(p)
+    if base != 0 { let src = std.ffi.Ptr.from_raw<u16>(base); for i in 0..n { dst.add(i).write(src.read_at(i)) } }
+    for i in 0..suffix.len() { dst.add(n+i).write(suffix.byte(i).to_u16()) }
+    p
+}
+
+// Context is owned by the core session. Shared status is metadata, never pixels.
+pub fn open(base: u64) -> u64 needs { std.Unsafe, Api, bloodvp.win.Api } {
+    let ctx = bloodvp.win.Api.alloc(0x40,72)
+    if ctx == 0 { return 0 }
+    for i in 0..5u64 {
+        let key = name(base,if i == 0 { ".status" } else if i == 1 { ".stop" } else if i == 2 { ".pause" } else if i == 3 { ".ready" } else { ".paused" })
+        let handle = if i == 0 { Api.open_mapping(0xf001f,0,key) } else { Api.open_event(0x100002,0,key) }
+        let _ = bloodvp.win.Api.free(key)
+        if handle == 0 { close(ctx); return 0 }
+        put(ctx,i,handle)
+    }
+    let resume_name = name(base,".resume")
+    put(ctx,7,Api.open_event(0x100002,0,resume_name))
+    let _ = bloodvp.win.Api.free(resume_name)
+    let frame_name = name(base,".frame")
+    put(ctx,8,Api.open_mutex(0x100001,0,frame_name))
+    let _ = bloodvp.win.Api.free(frame_name)
+    if get(ctx,8) == 0 { close(ctx); return 0 }
+    let view = Api.map(get(ctx,0),0xf001f,0,0,4096)
+    if view == 0 { close(ctx); return 0 }
+    put(ctx,5,view)
+    ctx
+}
+
+pub fn close(ctx: u64) needs { std.Unsafe, Api, bloodvp.win.Api } {
+    if ctx == 0 { return }
+    let view = get(ctx,5)
+    if view != 0 { let _ = Api.unmap(view) }
+    for i in 0..5u64 { let h = get(ctx,i); if h != 0 { let _ = bloodvp.win.Api.close_handle(h) } }
+    if get(ctx,7) != 0 { let _ = bloodvp.win.Api.close_handle(get(ctx,7)) }
+    if get(ctx,8) != 0 { let _ = bloodvp.win.Api.close_handle(get(ctx,8)) }
+    let _ = bloodvp.win.Api.free(ctx)
+}
+
+// In the direct Progman layout the wallpaper and icons are siblings.
+// In the legacy layout the wallpaper's WorkerW trails the icon host.
+priv fn above(hwnd: u64, anchor: u64) -> bool needs { Api } {
+    let cursor = hwnd
+    for _ in 0..512 {
+        cursor = Api.window(cursor,3)
+        if cursor == 0 { return false }
+        if cursor == anchor { return true }
+    }
+    false
+}
+
+priv fn ownership(hwnd: u64, parent: u64, icon: u64, icon_host: u64) -> bool needs { Api } {
+    if Api.is_window(parent) == 0 || Api.is_window(icon) == 0 || Api.get_parent(hwnd) != parent || Api.get_parent(icon) != icon_host { return false }
+    if parent == icon_host { above(hwnd,icon) } else { above(parent,icon_host) }
+}
+
+pub fn attach(hwnd: u64, ctx: u64, w: u32, h: u32, num: u32, den: u32) -> bool needs { std.Unsafe, Api, bloodvp.win.Api } {
+    let prog_cls = name(0,"Progman")
+    let def_cls = name(0,"SHELLDLL_DefView")
+    let worker_cls = name(0,"WorkerW")
+    defer { let _ = bloodvp.win.Api.free(prog_cls); let _ = bloodvp.win.Api.free(def_cls); let _ = bloodvp.win.Api.free(worker_cls) }
+    let prog = Api.find(prog_cls,0)
+    if prog == 0 { return false }
+    let result = bloodvp.com.Out { value: 0 }
+    let _ = Api.send_timeout(prog,0x052c,0x0d,1,2,1000,mut result)
+    let icon = Api.child(prog,0,def_cls,0)
+    let parent = prog
+    let icon_host = prog
+    let after = icon
+    if icon == 0 {
+        parent = 0; after = 1
+        let cursor = Api.child(0,0,0,0)
+        for _ in 0..512 {
+            if cursor == 0 { break }
+            icon = Api.child(cursor,0,def_cls,0)
+            if icon != 0 { icon_host = cursor; parent = Api.child(0,cursor,worker_cls,0); break }
+            cursor = Api.child(0,cursor,0,0)
+        }
+    }
+    if parent == 0 || icon == 0 { return false }
+    let _ = bloodvp.win.Api.set_user_data(hwnd,-16,0x46000000)
+    let _ = Api.parent(hwnd,parent)
+    if Api.get_parent(hwnd) != parent { return false }
+    let output = bloodvp.monitor.primary(hwnd)
+    if output.monitor == 0 { return false }
+    if Api.position(hwnd,after,0,0,output.width.to_i32(),output.height.to_i32(),0x10) == 0 { return false }
+    if !ownership(hwnd,parent,icon,icon_host) { return false }
+    let pid = bloodvp.com.Word { value: 0 }
+    if Api.owner(parent,mut pid) == 0 { return false }
+    let _ = bloodvp.win.Api.set_user_data(hwnd,-21,ctx)
+    let view = get(ctx,5)
+    put(view,0,1); put(view,17,1); put(view,1,w.to_u64()); put(view,2,h.to_u64()); put(view,3,num.to_u64()); put(view,4,den.to_u64())
+    put(view,5,output.width.to_u64()); put(view,6,output.height.to_u64()); put(view,7,hwnd); put(view,8,parent); put(view,9,icon)
+    put(view,43,output.monitor); put(view,44,output.dpi.to_u64()); put(view,45,output.hz.to_u64()); put(view,46,icon_host)
+    put(view,58,pid.value.to_u64()); put(view,59,1)
+    true
+}
+
+pub fn output_width(ctx: u64) -> u32 needs { std.Unsafe } { get(get(ctx,5),5).to_u32() }
+pub fn output_height(ctx: u64) -> u32 needs { std.Unsafe } { get(get(ctx,5),6).to_u32() }
+
+pub fn output_adapter(ctx: u64, low: u32, high: i32) needs { std.Unsafe } {
+    let view = get(ctx,5)
+    put(view,55,low.to_u64()); put(view,56,high.to_u32().to_u64()); put(view,57,1)
+}
+
+pub fn retire_host(ctx: u64, reason: u64) needs { std.Unsafe, bloodvp.win.Api } {
+    put(get(ctx,5),47,reason)
+    // The worker is the ownership boundary even if a blit is still in flight.
+    bloodvp.win.Api.exit_process(76)
+}
+
+pub fn invalidate(hwnd: u64) needs { std.Unsafe, bloodvp.win.Api } {
+    let ctx = bloodvp.win.Api.user_data(hwnd,-21)
+    if ctx != 0 { put(ctx,6,0) }
+}
+
+priv fn check_owner(hwnd: u64, ctx: u64) needs { std.Unsafe, Api, bloodvp.win.Api } {
+    if ctx == 0 { return }
+    let now = bloodvp.win.Api.tick()
+    let view = get(ctx,5)
+    put(view,28,now)
+    if now-get(ctx,6) < 500 { return }
+    put(ctx,6,now)
+    if Api.is_window(hwnd) == 0 { retire_host(ctx,1); return }
+    let parent = get(view,8)
+    let icon = get(view,9)
+    if Api.is_window(parent) == 0 || Api.is_window(icon) == 0 { retire_host(ctx,1); return }
+    if !ownership(hwnd,parent,icon,get(view,46)) { retire_host(ctx,3); return }
+    let output = bloodvp.monitor.primary(hwnd)
+    let old_hz = get(view,45)
+    let changed = output.monitor != get(view,43) || output.width.to_u64() != get(view,5) || output.height.to_u64() != get(view,6) ||
+        output.dpi.to_u64() != get(view,44) || (old_hz != 0 && output.hz != 0 && old_hz != output.hz.to_u64())
+    if changed { retire_host(ctx,2) }
+}
+
+pub fn control(hwnd: u64, ctx: u64, dev: u64, frame_in_flight: bool, mut shift: bloodvp.com.Time) -> i32 needs { std.Unsafe, Api, bloodvp.win.Api, bloodvp.render.Gpu } {
+    if ctx == 0 { return 0 }
+    if bloodvp.win.Api.wait(get(ctx,1),0) == 0 { return 1 }
+    check_owner(hwnd,ctx)
+    if bloodvp.win.Api.wait(get(ctx,2),0) != 0 { return 0 }
+    if frame_in_flight { return 3 }
+    let began = bloodvp.core.clock()
+    if !publish_pause(ctx,true) { return -2147023436 }
+    let _ = Api.signal(get(ctx,4))
+    while bloodvp.win.Api.wait(get(ctx,2),0) == 0 {
+        let removed = bloodvp.gpu_fault.reason(dev)
+        if removed < 0 { return removed }
+        // Pump the owning thread while paused too: cross-process SetParent and
+        // desktop/window notifications can synchronously wait for this thread.
+        // No decode, frame submission or source-clock advance occurs here.
+        let msg = bloodvp.win.Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_data: 0 }
+        for _ in 0..32 {
+            if bloodvp.win.Api.peek(mut msg,0,0,0,1) == 0 { break }
+            if msg.message == 0x12 || msg.message == 0x10 { return 1 }
+            if msg.message == 0x7e || msg.message == 0x02e0 { invalidate(msg.hwnd) }
+            let _ = bloodvp.win.Api.translate(msg)
+            let _ = bloodvp.win.Api.dispatch(msg)
+        }
+        let stop = get(ctx,1)
+        let resume = get(ctx,7)
+        if resume == 0 {
+            if bloodvp.win.Api.wait(stop,25) == 0 { return 1 }
+        } else {
+            let handles = [stop,resume]
+            let waited = bloodvp.win.Api.wait_ui(2,handles,500,0x04ff,4)
+            if waited == 0 || waited == 0xffffffff { return 1 }
+        }
+        check_owner(hwnd,ctx)
+    }
+    let _ = Api.reset(get(ctx,4))
+    if !publish_pause(ctx,false) { return -2147023436 }
+    shift.value += bloodvp.core.clock() - began
+    0
+}
+
+pub fn gpu_failure(ctx: u64, phase: u64, hr: i32, removed: i32) needs { std.Unsafe } {
+    if ctx == 0 { return }
+    let view = get(ctx,5)
+    put(view,37,hr.to_u32().to_u64()); put(view,38,removed.to_u32().to_u64()); put(view,39,phase)
+}
+
+pub fn adapter_luid(ctx: u64, low: u32, high: i32) needs { std.Unsafe } {
+    if ctx == 0 { return }
+    let view = get(ctx,5)
+    put(view,40,low.to_u64()); put(view,41,high.to_u32().to_u64())
+}
+
+pub fn checkpoint(ctx: u64) -> u64 needs { std.Unsafe } { get(get(ctx,5),31) }
+pub fn restored(ctx: u64, code: u64) needs { std.Unsafe } { put(get(ctx,5),32,code) }
+pub fn swap_size(ctx: u64, w: u32, h: u32) needs { std.Unsafe } {
+    put(get(ctx,5),34,w.to_u64())
+    put(get(ctx,5),35,h.to_u64())
+}
+pub fn output_fit(ctx: u64) -> bool needs { std.Unsafe } { get(get(ctx,5),36) == 1 }
+pub fn stop_requested(ctx: u64) -> bool needs { std.Unsafe, bloodvp.win.Api } { bloodvp.win.Api.wait(get(ctx,1),0) == 0 }
+pub fn stop_event(ctx: u64) -> u64 needs { std.Unsafe } { get(ctx,1) }
+pub fn pause_event(ctx: u64) -> u64 needs { std.Unsafe } { get(ctx,2) }
+
+// The controller tries the generation mutex without waiting. A stalled
+// publisher cannot block Bootstrap, and an abandoned publication is discarded.
+priv fn lock_frame(ctx: u64) -> bool needs { std.Unsafe, Api, bloodvp.win.Api } {
+    let handle = get(ctx,8)
+    let result = bloodvp.win.Api.wait(handle,10)
+    if result == 0 { return true }
+    if result == 0x80 { let _ = Api.release_mutex(handle) }
+    false
+}
+
+priv fn publish_pause(ctx: u64, paused: bool) -> bool needs { std.Unsafe, Api, bloodvp.win.Api } {
+    if !lock_frame(ctx) { return false }
+    defer { let _ = Api.release_mutex(get(ctx,8)) }
+    let view = get(ctx,5)
+    let ready = get(view,49) & 1
+    put(view,49,if paused { ready | 6 } else { ready })
+    put(view,13,if paused { 2 } else { 1 })
+    put(view,48,get(view,48)+1)
+    true
+}
+
+@derive(Copy)
+pub struct LoopGaps { count: u64, minimum: u64, maximum: u64, sum: u64, over_target: u64 }
+
+pub fn frame(hwnd: u64, count: u64, pts: i64, latest_gap: u64, gaps: LoopGaps) needs { std.Unsafe, Api, bloodvp.win.Api } {
+    let ctx = bloodvp.win.Api.user_data(hwnd,-21)
+    if ctx == 0 || !lock_frame(ctx) { return }
+    let view = get(ctx,5)
+    let first = (get(view,49) & 1) == 0
+    put(view,10,count); put(view,11,pts.to_u64()); put(view,12,bloodvp.win.Api.tick())
+    put(view,50,gaps.count); put(view,51,gaps.minimum); put(view,52,gaps.maximum); put(view,53,gaps.sum)
+    put(view,54,gaps.over_target); put(view,60,latest_gap)
+    if first { put(view,33,pts.to_u64()); put(view,13,1); put(view,49,1) }
+    put(view,48,get(view,48)+1)
+    let _ = Api.release_mutex(get(ctx,8))
+    if first {
+        let _ = bloodvp.win.Api.show(hwnd,4)
+        let _ = Api.signal(get(ctx,3))
+    }
+}

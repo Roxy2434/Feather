@@ -1,0 +1,29 @@
+namespace feather.frame_status
+
+@derive(Copy)
+pub struct Sample { valid: bool, sequence: u64, count: u64, pts: u64, first: u64, flags: u64, tick: u64,
+    loops: u64, min_gap: u64, max_gap: u64, sum_gap: u64, over_target: u64, last_gap: u64 }
+
+pub fn empty() -> Sample {
+    Sample { valid: false, sequence: 0, count: 0, pts: 0, first: 0, flags: 0, tick: 0,
+        loops: 0, min_gap: 0, max_gap: 0, sum_gap: 0, over_target: 0, last_gap: 0 }
+}
+
+pub fn sample(view: u64, mutex: u64, prior: Sample) -> Sample needs { std.Unsafe, feather.ipc.Api, feather.process.Api } {
+    if view == 0 || mutex == 0 || feather.win.get(view,59) != 1 { return prior }
+    let acquired = feather.ipc.Api.wait(mutex,0)
+    if acquired == 0x80 {
+        feather.win.put(view,59,0)
+        let _ = feather.process.Api.release_mutex(mutex)
+        return prior
+    }
+    if acquired != 0 { return prior }
+    defer { let _ = feather.process.Api.release_mutex(mutex) }
+    let sequence = feather.win.get(view,48)
+    if sequence == 0 { return prior }
+    Sample { valid: true, sequence, count: feather.win.get(view,10),
+        pts: feather.win.get(view,11), first: feather.win.get(view,33), flags: feather.win.get(view,49),
+        tick: feather.win.get(view,12), loops: feather.win.get(view,50), min_gap: feather.win.get(view,51),
+        max_gap: feather.win.get(view,52), sum_gap: feather.win.get(view,53),
+        over_target: feather.win.get(view,54), last_gap: feather.win.get(view,60) }
+}

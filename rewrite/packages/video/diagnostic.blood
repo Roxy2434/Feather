@@ -1,0 +1,22 @@
+namespace bloodvp.diagnostic
+
+@repr(C) @derive(Copy)
+pub struct AdapterDesc {
+    description: [u16; 128], vendor: u32, device: u32, subsystem: u32, revision: u32,
+    dedicated_video: u64, dedicated_system: u64, shared: u64, luid_lo: u32, luid_hi: i32
+}
+
+pub fn adapter(dev: u64) needs { std.Unsafe, bloodvp.com.Call, bloodvp.render.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.mem.size_of<AdapterDesc>() != 304 { return }
+    let dxgi = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.query(dev, bloodvp.com.guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), mut dxgi)
+    if hr < 0 { return }
+    defer bloodvp.com.release(dxgi.value)
+    let a = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.out(bloodvp.com.slot(dxgi.value, 7), dxgi.value, mut a)
+    if hr < 0 { return }
+    defer bloodvp.com.release(a.value)
+    let desc = AdapterDesc { description: [0; 128], vendor: 0, device: 0, subsystem: 0, revision: 0, dedicated_video: 0, dedicated_system: 0, shared: 0, luid_lo: 0, luid_hi: 0 }
+    hr = bloodvp.render.Gpu.adapter_desc(bloodvp.com.slot(a.value, 8), a.value, mut desc)
+    if hr >= 0 { std.sys.Stdio.write_out("Adapter vendor=${desc.vendor} device=${desc.device} luid_hi=${desc.luid_hi} luid_lo=${desc.luid_lo}\n")? }
+}

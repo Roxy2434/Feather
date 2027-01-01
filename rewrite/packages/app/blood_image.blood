@@ -1,0 +1,135 @@
+namespace feather.blood_image
+
+@repr(C) @derive(Copy)
+pub struct Startup { version: u32, debug: u64, suppress_thread: i32, suppress_codecs: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Paint { dc: u64, erase: i32, rect: feather.win.Rect, restore: i32, update: i32, reserved: [u8;32] }
+
+pub extern service Native {
+    fn start(mut token: feather.win.Out, options: Startup, output: u64) -> i32 = "GdiplusStartup"
+    fn shutdown(token: u64) = "GdiplusShutdown"
+    fn load(path: u64, mut image: feather.win.Out) -> i32 = "GdipLoadImageFromFileICM"
+    fn dispose(image: u64) -> i32 = "GdipDisposeImage"
+    fn width(image: u64, mut width: feather.win.Word) -> i32 = "GdipGetImageWidth"
+    fn height(image: u64, mut height: feather.win.Word) -> i32 = "GdipGetImageHeight"
+    fn make_graphics(dc: u64, mut graphics: feather.win.Out) -> i32 = "GdipCreateFromHDC"
+    fn free_graphics(graphics: u64) -> i32 = "GdipDeleteGraphics"
+    fn clear(graphics: u64, argb: u32) -> i32 = "GdipGraphicsClear"
+    fn interpolation(graphics: u64, kind: i32) -> i32 = "GdipSetInterpolationMode"
+    fn draw(graphics: u64, image: u64, x: i32, y: i32, w: i32, h: i32) -> i32 = "GdipDrawImageRectI"
+    fn begin(hwnd: u64, mut paint: Paint) -> u64 = "BeginPaint"
+    fn end(hwnd: u64, paint: Paint) -> i32 = "EndPaint"
+    fn userdata(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn invalidate(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn update(hwnd: u64) -> i32 = "UpdateWindow"
+    @c_symbol("fn_image_window") fn callback() -> std.ffi.CFn<fn(u64,u32,u64,i64)->i64>;
+}
+
+priv fn paint_image(hwnd: u64, ctx: u64, dc: u64) needs { std.Unsafe, Native, feather.win.Api } {
+    if ctx == 0 || dc == 0 { return }
+    let rect = feather.win.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    if feather.win.Api.client(hwnd,mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 { return }
+    let w = feather.win.get(ctx,1)
+    let h = feather.win.get(ctx,2)
+    let scale_x = rect.right.to_u64()
+    let scale_y = rect.bottom.to_u64()
+    let fit_width = scale_x*h <= scale_y*w
+    let out_w = if fit_width { scale_x } else { (w*scale_y+h/2)/h }
+    let out_h = if fit_width { (h*scale_x+w/2)/w } else { scale_y }
+    let output_width = if out_w > 0 { out_w } else { 1u64 }
+    let output_height = if out_h > 0 { out_h } else { 1u64 }
+    let graphics = feather.win.Out { value: 0 }
+    if Native.make_graphics(dc,mut graphics) != 0 { return }
+    defer { let _ = Native.free_graphics(graphics.value) }
+    let _ = Native.clear(graphics.value,0xff000000)
+    let _ = Native.interpolation(graphics.value,7)
+    let x = (scale_x-output_width).to_i32()/2
+    let y = (scale_y-output_height).to_i32()/2
+    if Native.draw(graphics.value,feather.win.get(ctx,0),x,y,output_width.to_i32(),output_height.to_i32()) == 0 {
+        let status = feather.win.get(ctx,3)
+        feather.win.put(status,34,output_width); feather.win.put(status,35,output_height)
+        feather.win.put(ctx,4,1)
+    }
+}
+
+@c_fn("fn_image_window")
+pub fn window(hwnd: u64, message: u32, wp: u64, lp: i64) -> i64 {
+    provide { std.Unsafe, Native, feather.win.Api } {
+        if message == 0x14 { return 1 }
+        if message == 0xf {
+            let paint = Paint { dc: 0, erase: 0, rect: feather.win.Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0, reserved: [0;32] }
+            let dc = Native.begin(hwnd,mut paint)
+            paint_image(hwnd,Native.userdata(hwnd,-21),dc)
+            let _ = Native.end(hwnd,paint)
+            return 0
+        }
+        if message == 2 { feather.win.Api.quit(0); return 0 }
+        feather.win.Api.default_proc(hwnd,message,wp,lp)
+    }
+}
+
+pub fn run(path: str, base: str) -> u32 needs { std.Unsafe, Native, feather.source.Native, feather.blood_web.Native, feather.win.Api, feather.ipc.Api, feather.process.Api } {
+    let lease = feather.source.acquire(path)
+    defer feather.source.close(lease)
+    if lease.handle == 0 { return 97 }
+    let info = feather.source.empty_info()
+    if feather.source.Native.info(lease.handle,mut info) == 0 || info.size_high != 0 || info.size_low > 64*1024*1024 { return 97 }
+    let token = feather.win.Out { value: 0 }
+    if Native.start(mut token,Startup { version: 1, debug: 0, suppress_thread: 0, suppress_codecs: 1 },0) != 0 { return 97 }
+    defer Native.shutdown(token.value)
+    let image = feather.win.Out { value: 0 }
+    let filename = feather.win.wide(path.replace("/","\\"))
+    defer { let _ = feather.win.Api.free(filename) }
+    if filename == 0 || Native.load(filename,mut image) != 0 || image.value == 0 { return 97 }
+    defer { let _ = Native.dispose(image.value) }
+    let w = feather.win.Word { value: 0 }; let h = feather.win.Word { value: 0 }
+    if Native.width(image.value,mut w) != 0 || Native.height(image.value,mut h) != 0 || w.value == 0 || h.value == 0 || w.value > 16384 || h.value > 16384 || w.value.to_u64()*h.value.to_u64() > 48000000 { return 97 }
+    let handles = [feather.blood_web.open(base,".status",0),feather.blood_web.open(base,".stop",2),feather.blood_web.open(base,".pause",2),feather.blood_web.open(base,".ready",2),feather.blood_web.open(base,".paused",2)]
+    defer { for i in 0..5u64 { if handles[i] != 0 { let _ = feather.win.Api.close(handles[i]) } } }
+    for i in 0..5u64 { if handles[i] == 0 { return 81 } }
+    let status = feather.process.Api.map(handles[0],2,0,0,4096)
+    if status == 0 { return 81 }
+    defer { let _ = feather.process.Api.unmap(status) }
+    let ctx = feather.win.Api.alloc(0x40,40)
+    if ctx == 0 { return 97 }
+    defer { let _ = feather.win.Api.free(ctx) }
+    feather.win.put(ctx,0,image.value); feather.win.put(ctx,1,w.value.to_u64()); feather.win.put(ctx,2,h.value.to_u64()); feather.win.put(ctx,3,status)
+    let name = feather.win.wide("Feather.Blood.StillImage")
+    defer { let _ = feather.win.Api.free(name) }
+    let instance = feather.win.Api.module(0)
+    let cls = feather.win.WindowClass { size: 80, style: 3, proc: std.ffi.CFn.raw(Native.callback()), cls_extra: 0, win_extra: 0, instance, icon: 0, cursor: 0, brush: 0, menu: 0, name, small_icon: 0 }
+    if feather.win.Api.register(cls) == 0 { return 92 }
+    let hwnd = feather.win.Api.create(0,name,name,0,0,0,1,1,0,0,instance,0)
+    if hwnd == 0 { return 92 }
+    defer { let _ = feather.win.Api.destroy(hwnd) }
+    let _ = feather.blood_web.Native.style(hwnd,-21,ctx.to_i64())
+    if !feather.blood_web.attach(hwnd,status) { return 92 }
+    feather.win.put(status,17,4); feather.win.put(status,1,w.value.to_u64()); feather.win.put(status,2,h.value.to_u64())
+    let _ = Native.invalidate(hwnd,0,0)
+    let _ = Native.update(hwnd)
+    if feather.win.get(ctx,4) == 0 { return 97 }
+    let _ = feather.ipc.Api.signal(handles[3])
+    if feather.process.Api.timer(hwnd,1,75,0) == 0 { return 92 }
+    let msg = feather.win.msg()
+    let paused = false
+    while feather.win.Api.get(mut msg,0,0,0) > 0 {
+        if msg.message == 0x10 || feather.ipc.Api.wait(handles[1],0) == 0 { return 0 }
+        if msg.message == 0x113 {
+            feather.win.put(status,28,feather.win.Api.tick())
+            if feather.blood_web.Native.parent(hwnd) != feather.win.get(status,8) { return 76 }
+            let hold = feather.ipc.Api.wait(handles[2],0) == 0
+            if hold != paused {
+                if hold { let _ = feather.ipc.Api.signal(handles[4]) } else { let _ = feather.process.Api.reset(handles[4]) }
+                paused = hold
+            }
+        }
+        let _ = feather.win.Api.translate(msg); let _ = feather.win.Api.dispatch(msg)
+    }
+    0
+}
+
+test "GDI+ startup and paint match Win64 layout" {
+    assert std.mem.size_of<Startup>() == 24
+    assert std.mem.size_of<Paint>() == 72
+}

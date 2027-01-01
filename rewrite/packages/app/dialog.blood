@@ -1,0 +1,57 @@
+namespace feather.dialog
+@repr(C) @derive(Copy)
+pub struct OpenFile { size: u32, owner: u64, instance: u64, filter: u64, custom: u64, custom_max: u32, filter_index: u32, file: u64, file_max: u32, file_title: u64, file_title_max: u32, initial: u64, title: u64, flags: u32, file_offset: u16, extension_offset: u16, default_extension: u64, data: u64, hook: u64, template: u64, reserved: u64, reserved_word: u32, flags_ex: u32 }
+@repr(C) @derive(Copy)
+pub struct Folder { owner: u64, root: u64, display: u64, title: u64, flags: u32, callback: u64, data: u64, image: i32 }
+pub extern service Api {
+    fn open(mut info: OpenFile) -> i32 = "GetOpenFileNameW"
+    fn folder(mut info: Folder) -> u64 = "SHBrowseForFolderW"
+    fn folder_path(item: u64, path: u64, count: u32, options: u32) -> i32 = "SHGetPathFromIDListEx"
+}
+pub fn pick_folder(hwnd: u64) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    choose_folder(hwnd,"Chọn thư mục nền HTML hoặc dự án Web Wallpaper Engine")
+}
+
+pub fn pick_media_folder(hwnd: u64) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    choose_folder(hwnd,"Chọn thư mục media cho hình nền Web")
+}
+
+priv fn choose_folder(hwnd: u64, description: str) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let buffer = feather.win.Api.alloc(0x40,65536)
+    if buffer == 0 { return "" }
+    let title = feather.win.wide(description)
+    defer { let _ = feather.win.Api.free(buffer); let _ = feather.win.Api.free(title) }
+    let info = Folder { owner: hwnd, root: 0, display: buffer, title, flags: 0x41, callback: 0, data: 0, image: 0 }
+    let item = Api.folder(mut info)
+    if item == 0 { return "" }
+    defer feather.win.Api.co_free(item)
+    if Api.folder_path(item,buffer,32768,0) == 0 { "" } else { feather.win.text(buffer) }
+}
+pub fn pick(hwnd: u64, image: bool, texture: bool) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let description = if texture { "Chọn ảnh hoặc video cho Scene" }
+        else if image { "Thêm ảnh PNG hoặc JPEG" } else { "Thêm video MP4, MKV hoặc WebM" }
+    let label = if texture { "PNG, JPEG, GIF, MP4" } else if image { "PNG, JPEG" } else { "Video MP4, MKV, WebM" }
+    let pattern = if texture { "*.png;*.jpg;*.jpeg;*.gif;*.mp4" }
+        else if image { "*.png;*.jpg;*.jpeg" } else { "*.mp4;*.mkv;*.webm" }
+    choose_file(hwnd,description,label,pattern)
+}
+
+pub fn pick_media_file(hwnd: u64, video: bool) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    if video { choose_file(hwnd,"Chọn video cho hình nền Web","Web video (*.webm;*.ogg;*.ogv)","*.webm;*.ogg;*.ogv") }
+    else { choose_file(hwnd,"Chọn ảnh cho hình nền Web","Web images","*.png;*.apng;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.svg;*.webp") }
+}
+
+priv fn choose_file(hwnd: u64, description: str, label: str, pattern: str) -> str needs { std.Unsafe, Api, feather.win.Api } {
+    let file = feather.win.Api.alloc(0x40,65536)
+    let filter = feather.win.Api.alloc(0x40,2*(label.len()+pattern.len()+3))
+    let title = feather.win.wide(description)
+    if file == 0 || filter == 0 { let _ = feather.win.Api.free(file); let _ = feather.win.Api.free(filter); let _ = feather.win.Api.free(title); return "" }
+    defer { let _ = feather.win.Api.free(file); let _ = feather.win.Api.free(filter); let _ = feather.win.Api.free(title) }
+    let p = std.ffi.MutPtr.from_raw<u16>(filter)
+    for i in 0..label.len() { p.add(i).write(label.byte(i).to_u16()) }
+    for i in 0..pattern.len() { p.add(label.len()+1+i).write(pattern.byte(i).to_u16()) }
+    let info = OpenFile { size: 152, owner: hwnd, instance: 0, filter, custom: 0, custom_max: 0, filter_index: 1, file, file_max: 32768, file_title: 0, file_title_max: 0, initial: 0, title, flags: 0x00081808, file_offset: 0, extension_offset: 0, default_extension: 0, data: 0, hook: 0, template: 0, reserved: 0, reserved_word: 0, flags_ex: 0 }
+    if Api.open(mut info) == 0 { return "" }
+    feather.win.text(file)
+}
+test "Win64 common file dialog ABI" { assert std.mem.size_of<OpenFile>() == 152 }

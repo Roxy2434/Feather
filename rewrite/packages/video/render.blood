@@ -1,0 +1,75 @@
+namespace bloodvp.render
+
+@repr(C) @derive(Copy)
+pub struct Texture { w: u32, h: u32, mips: u32, array_size: u32, format: u32, samples: u32, quality: u32, usage: u32, bind: u32, cpu: u32, misc: u32 }
+@repr(C) @derive(Copy)
+pub struct Content { frame_format: u32, in_num: u32, in_den: u32, iw: u32, ih: u32, out_num: u32, out_den: u32, ow: u32, oh: u32, usage: u32 }
+@repr(C) @derive(Copy)
+pub struct Input { fourcc: u32, dimension: u32, mip: u32, slice: u32 }
+@repr(C) @derive(Copy)
+pub struct Output { dimension: u32, mip: u32, first_slice: u32, array_size: u32 }
+@repr(C) @derive(Copy)
+pub struct Stream { enabled: i32, output_index: u32, field: u32, past_count: u32, future_count: u32, past: u64, input: u64, future: u64, right_past: u64, right_input: u64, right_future: u64 }
+@repr(C) @derive(Copy)
+pub struct Mapped { data: u64, pitch: u32, depth_pitch: u32 }
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+@repr(C) @derive(Copy)
+pub struct Query { kind: u32, misc: u32 }
+@repr(C) @derive(Copy)
+pub struct SwapDesc { w: u32, h: u32, format: u32, stereo: i32, samples: u32, quality: u32, usage: u32, count: u32, scaling: u32, effect: u32, alpha: u32, flags: u32 }
+
+pub extern service Gpu {
+    fn sleep(ms: u32) = "Sleep"
+    @indirect fn adapter_desc(f: u64, obj: u64, mut out: bloodvp.diagnostic.AdapterDesc) -> i32
+    @indirect fn get_desc(f: u64, obj: u64, mut desc: Texture)
+    @indirect fn texture(f: u64, obj: u64, desc: Texture, initial: u64, mut result: bloodvp.com.Out) -> i32
+    @indirect fn enumerator(f: u64, obj: u64, desc: Content, mut result: bloodvp.com.Out) -> i32
+    @indirect fn processor(f: u64, obj: u64, enumerator: u64, index: u32, mut result: bloodvp.com.Out) -> i32
+    @indirect fn input_view(f: u64, obj: u64, texture: u64, enumerator: u64, desc: Input, mut result: bloodvp.com.Out) -> i32
+    @indirect fn output_view(f: u64, obj: u64, texture: u64, enumerator: u64, desc: Output, mut result: bloodvp.com.Out) -> i32
+    @indirect fn make_query(f: u64, obj: u64, desc: Query, mut result: bloodvp.com.Out) -> i32
+    @indirect fn blt(f: u64, obj: u64, processor: u64, output: u64, frame: u32, count: u32, input: Stream) -> i32
+    @indirect fn set_source(f: u64, obj: u64, processor: u64, index: u32, enabled: i32, rect: Rect)
+    @indirect fn set_target(f: u64, obj: u64, processor: u64, enabled: i32, rect: Rect)
+    @indirect fn stream_mode(f: u64, obj: u64, processor: u64, index: u32, enabled: i32)
+    @indirect fn stream_color(f: u64, obj: u64, processor: u64, index: u32, bits: bloodvp.com.Word)
+    @indirect fn output_color(f: u64, obj: u64, processor: u64, bits: bloodvp.com.Word)
+    @indirect fn copy(f: u64, obj: u64, dest: u64, src: u64)
+    @indirect fn end(f: u64, obj: u64, query: u64)
+    @indirect fn flush(f: u64, obj: u64)
+    @indirect fn data(f: u64, obj: u64, query: u64, mut complete: bloodvp.com.Word, size: u32, flags: u32) -> i32
+    @indirect fn removed(f: u64, obj: u64) -> i32
+    @indirect fn map(f: u64, obj: u64, texture: u64, subresource: u32, mode: u32, flags: u32, mut mapped: Mapped) -> i32
+    @indirect fn unmap(f: u64, obj: u64, texture: u64, subresource: u32)
+    @indirect fn create_swap(f: u64, obj: u64, dev: u64, hwnd: u64, desc: SwapDesc, fullscreen: u64, restrict_to: u64, mut result: bloodvp.com.Out) -> i32
+    @indirect fn get_buffer(f: u64, obj: u64, index: u32, iid: bloodvp.com.Guid, mut result: bloodvp.com.Out) -> i32
+    @indirect fn present(f: u64, obj: u64, interval: u32, flags: u32) -> i32
+    @indirect fn association(f: u64, obj: u64, hwnd: u64, flags: u32) -> i32
+    @indirect fn make_fence(f: u64, obj: u64, initial: u64, flags: u32, iid: bloodvp.com.Guid, mut result: bloodvp.com.Out) -> i32
+    @indirect fn signal(f: u64, obj: u64, fence: u64, value: u64) -> i32
+    @indirect fn fence_event(f: u64, obj: u64, value: u64, event: u64) -> i32
+    @indirect fn completed(f: u64, obj: u64) -> u64
+}
+
+pub fn make_swap(dev: u64, hwnd: u64, w: u32, h: u32, mut swap: bloodvp.com.Out) -> i32 needs { Gpu, bloodvp.com.Call, std.Unsafe } {
+    if std.mem.size_of<SwapDesc>() != 48 { return -2147467259 }
+    let dxgi = bloodvp.com.Out { value: 0 }
+    let hr = bloodvp.com.query(dev, bloodvp.com.guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c3288fd5f44c84c), mut dxgi)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(dxgi.value)
+    let adapter = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.out(bloodvp.com.slot(dxgi.value, 7), dxgi.value, mut adapter)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(adapter.value)
+    let factory = bloodvp.com.Out { value: 0 }
+    hr = bloodvp.com.Call.qi(bloodvp.com.slot(adapter.value, 6), adapter.value, bloodvp.com.guid(0x50c83a1c, 0xe072, 0x4c48, 0x87b03630fa36a6d0), mut factory)
+    if hr < 0 { return hr }
+    defer bloodvp.com.release(factory.value)
+    let desc = SwapDesc { w, h, format: 87, stereo: 0, samples: 1, quality: 0, usage: 0x20, count: 2, scaling: 0, effect: 4, alpha: 3, flags: 0 }
+    hr = Gpu.create_swap(bloodvp.com.slot(factory.value, 15), factory.value, dev, hwnd, desc, 0, 0, mut swap)
+    if hr < 0 { return hr }
+    hr = Gpu.association(bloodvp.com.slot(factory.value, 8), factory.value, hwnd, 2)
+    if hr < 0 { bloodvp.com.release(swap.value); swap.value = 0 }
+    hr
+}

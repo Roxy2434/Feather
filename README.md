@@ -1,5 +1,7 @@
 # Feather 0.1.1-dev — Windows x64
 
+The 2027-01-01 Windows preview and build instructions are in [Feather Blood Rewrite](rewrite/README.md).
+
 ## Kết quả mới nhất — Đợt 001: Audit và Atlas
 
 **Kết luận: Atlas đạt mục tiêu giảm tài nguyên trên clip thử, nhưng FAIL tiêu chí giữ nguyên ảnh. Không đưa Atlas vào đường phát mặc định.** Đây là thí nghiệm sau 0.1.1-dev, không phải nội dung của bản ZIP phát hành cũ.

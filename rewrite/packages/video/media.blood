@@ -1,0 +1,15 @@
+namespace bloodvp.media
+
+
+pub extern service Mf {
+    fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn co_exit() = "CoUninitialize"
+    fn startup(version: u32, flags: u32) -> i32 = "MFStartup"
+    fn shutdown() -> i32 = "MFShutdown"
+    fn create_factory(iid: bloodvp.com.Guid, mut out: bloodvp.com.Out) -> i32 = "CreateDXGIFactory1"
+    fn d3d_device(adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, count: u32, sdk: u32, mut device: bloodvp.com.Out, mut level: bloodvp.com.Word, mut context: bloodvp.com.Out) -> i32 = "D3D11CreateDevice"
+    fn dxgi_manager(mut token: bloodvp.com.Word, mut manager: bloodvp.com.Out) -> i32 = "MFCreateDXGIDeviceManager"
+    fn attributes(mut result: bloodvp.com.Out, capacity: u32) -> i32 = "MFCreateAttributes"
+    fn media_type(mut result: bloodvp.com.Out) -> i32 = "MFCreateMediaType"
+    fn reader(path: u64, attrs: u64, mut result: bloodvp.com.Out) -> i32 = "MFCreateSourceReaderFromURL"
+}
